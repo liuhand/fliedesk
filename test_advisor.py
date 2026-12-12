@@ -79,3 +79,46 @@ class AdviceTests(unittest.TestCase):
         v=self.op("ask",text="帮我提取要点",focus=file)
         self.assertEqual(v["files"][0]["id"],file["id"])
         self.assertEqual(v["files"][0]["src"],"已指定")
+
+    def test_intents_and_risk(self):
+        result=self.op("ask",text="帮我找 Karmada 周报")
+        self.assertEqual(result["intent"],"查找")
+        self.assertEqual(result["files"][0]["coverage"],"仅元数据")
+        with self.assertRaises(ValueError):self.op("intent",id=result["id"],confirm=True)
+        op=self.op("ask",text="删除本周重复文件")
+        self.assertEqual(op["intent"],"操作")
+        with self.assertRaises(ValueError):self.op("prepare",id=op["id"])
+        a=self.op("ask",text="分析合同冲突")
+        self.assertTrue(a["risk"])
+        self.assertIn("签发",a["counter"])
+    def test_reuse(self):
+        with self.assertRaises(ValueError):self.op("ask",text="沿用上次周报")
+        a=self.op("ask",text="上周周报")
+        self.op("weekly",id=a["id"],scope="Karmada",template="完成与下周计划")
+        b=self.op("ask",text="沿用上次周报",previous=a["id"])
+        self.assertNotEqual(a["thread"],b["thread"])
+        self.assertEqual(b["goal"],"完成与下周计划")
+        self.assertEqual(len(b["files"]),1)
+        self.assertNotIn("上周",b["turns"][0])
+    def test_intent_model(self):
+        a=self.op("ask",text="先分析再整理 Karmada 周报")
+        with patch("station.deepseek",return_value=(True,"交付",{"total_tokens":16},"mock")):
+            b=self.op("intent",id=a["id"],confirm=True,model="mock",_key="example-key")
+        self.assertEqual(b["intent"],"交付")
+        self.assertEqual(self.s.read(b["trace"])["events"][-1]["usage"]["total_tokens"],16)
+    def test_single_thread(self):
+        a=self.op("ask",text="整理 Karmada 周报")
+        b=self.op("ask",text="再精简",previous=a["id"])
+        self.s.create(dict(thread=a["thread"],goal="周报"))
+        with self.assertRaises(ValueError):self.s.create(dict(thread=b["thread"],goal="周报"))
+
+    def test_feedback_example_gate(self):
+        a=self.op("ask",text="整理 Karmada 周报")
+        b=self.op("ask",text="整理 Karmada 周报")
+        def record(o):return self.op("correction",id=o["id"],rule="先写阻塞")["suggest"]
+        self.assertFalse(record(a))
+        self.assertFalse(record(a))
+        self.assertTrue(record(b))
+        for f in self.docs.glob("*"):f.write_text("新版本")
+        self.assertFalse(record(a))
+

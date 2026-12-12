@@ -149,7 +149,11 @@ LINKS=[
 def ask(d,q):
     task=q.get("text","").strip()
     if not 1<=len(task)<=2400:raise ValueError("请输入 1 到 2,400 字任务")
-    prior=recall(d,q["previous"]) if q.get("previous") else {}
+    reuse="沿用上次周报" in task
+    saved=d.get("weekly_confirmed",{}) if reuse else {}
+    if reuse and not saved:raise ValueError("还没有确认的周报范围，请先在一次周报对话中确认模板。")
+    if reuse:task="本周周报 "+saved["scope"]+" "+task.replace("沿用上次周报","")
+    prior=recall(d,q["previous"]) if q.get("previous") and not reuse else {}
     turns=(prior.get("turns",[])+[task])[-6:]
     if len(prior.get("turns",[]))>=6:raise ValueError("本轮已记录 6 条需求，请新建对话。原底稿保留在历史对话中。")
     if len("\n".join(turns))>3000:raise ValueError("上下文已满，请另起对话")
@@ -158,7 +162,11 @@ def ask(d,q):
     main=next((x for x in chosen if x[1] and re.search(x[1],norm(task))),chosen[0])
     terms=list(dict.fromkeys(words(turns[-1])+words(alltext)))[:30]
     files,topics=ranked(d,alltext,terms)
-    focus=q.get("focus")
+    if reuse:
+        scope_terms=words(saved["scope"])
+        if not scope_terms:scope_terms=[norm(saved["scope"])]
+        files,topics=ranked(d,"本周 "+saved["scope"],scope_terms)
+    focus=None if reuse else q.get("focus")
     if isinstance(focus,dict) and focus.get("id"):
         r=d.db.execute("select * from files where id=? and path=?",(focus["id"],focus.get("path"))).fetchone()
         if not r:raise ValueError("请更新索引后重选文件")
@@ -178,6 +186,10 @@ def ask(d,q):
     obj=dict(id=key,turns=turns,title=task.splitlines()[0][:52],category=main[0],goal=main[3],terms=terms[:10],files=files,topics=topics,
        pages=list({p["url"]:p for p in pages}.values())[:10],notes=notes,skills=helpers,when=int(time.time()),preferences=d.get("desk_rule",""),
        answer=f"已按「{main[0]}」查找。"+(f"优先看 {len(files)} 份本机材料。" if files else "暂未命中本机文件，可补充客户名、项目简称或产品名。")+main[3])
+    obj["thread"]=prior.get("thread",prior.get("id",key))
+    obj["scope"]=saved.get("scope",prior.get("scope",""))
+    obj["template"]=saved.get("template",prior.get("template",""))
+    describe(d,obj,alltext)
     return persist(d,obj)
 
 def persist(d,o):
@@ -186,6 +198,7 @@ def persist(d,o):
         parts.append(f'{i}. {r["name"]} · {r["src"]} · '+time.strftime("%Y-%m-%d",time.localtime(r["mt"]))+"\n   "+r["path"])
     parts+=["## 知识与网页线索"]+[x["title"] for x in o["notes"]]+[p["title"]+" "+p["url"] for p in o["pages"]]
     parts+=["## 匹配的本机助手（尚未运行）"]+[s["name"] for s in o["skills"]]
+    if "draft" in o:parts+=["## 草稿",o["draft"],"反例 · "+o["counter"]]
     parts+=["## 下一步","核实来源，选择需要引用的材料，再决定是否交给模型。文档修改时间不代表工作实际完成时间。"]
     o["path"]=output(d,o["id"],"\n\n".join(parts)+"\n")
     with d.db:
@@ -198,6 +211,7 @@ def recall(d,key):
 
 def prepare(d,q):
     o=recall(d,q["id"])
+    if o.get("intent")=="操作":raise ValueError("操作仅提供本地清单")
     parts=[]
     def pick(k,idx):return idx in q.get(k,[])
     for r in o["files"]:
@@ -207,7 +221,7 @@ def prepare(d,q):
         except OSError:raise ValueError("文件已移动，请更新索引") from None
         result=d.local_summary(r)
         piece=result["note"] if result["label"].startswith("本地摘录") else "仅提供文件名，尚无可读片段。"
-        parts.append(r["name"]+" · "+time.strftime("%Y-%m-%d",time.localtime(r["mt"]))+"\n"+piece[:540])
+        parts.append(r["name"]+" · "+r.get("version","版本待核")+" · 修改时间 "+time.strftime("%Y-%m-%d",time.localtime(r["mt"]))+"\n"+piece[:540])
     for r in o["notes"]:
         if pick("notes",r["id"]):parts.append(r["title"]+"\n"+r["body"][:1000])
     for r in o["pages"]:
@@ -226,12 +240,46 @@ def handle(d,q):
     d.db.executescript("""create table if not exists dialogue(id text primary key,title text,created int,data text);
     create table if not exists knowledge(id text primary key,title text,body text);""")
     if op=="ask":return ask(d,q)
+    if op=="intent":
+        obj=recall(d,q["id"])
+        t="\n".join(obj["turns"])
+        intent,trace=interpret(d,dict(q,text=t))
+        describe(d,obj,t,intent);obj["trace"]=trace
+        return persist(d,obj)
+    if op=="weekly":
+        obj=recall(d,q["id"])
+        scope=q["scope"].strip();template=q["template"].strip()
+        if "周报" not in "".join(obj["turns"]) or not 1<=len(scope)<=80 or not 1<=len(template)<=500 or re.search("上周|本周|这周|上次|参考|之前|20[0-9]{2}",scope):
+            raise ValueError("请仅填写不含日期的项目关键词和周报结构。")
+        with d.db:d.put("weekly_confirmed",dict(scope=scope,template=template))
+        return {"ok":True}
     if op=="recall":return recall(d,q["id"])
     if op=="prepare":return prepare(d,q)
     if op=="web":
         obj=recall(d,q["id"])
         obj["pages"]=list({x["url"]:x for x in web(q["query"])+obj["pages"]}.values())[:10]
         return persist(d,obj)
+    if op=="correction":
+        obj=recall(d,q["id"])
+        rule=q["rule"].strip()
+        if not 1<=len(rule)<=180:raise ValueError("请填写不超过 180 字的纠正要求。")
+        pref=d.get("desk_rule","")
+        if rule not in pref.splitlines():pref=(pref+"\n"+rule).strip()
+        if len(pref)>650:raise ValueError("请先在知识库与偏好精简已有规则。")
+        import hashlib
+        slot="review_"+hashlib.sha256((obj["category"]+"\n"+rule).encode()).hexdigest()
+        refs=d.get(slot,{})
+        refs[obj.get("thread",obj["id"])]=obj["id"]
+        with d.db:
+            d.put("desk_rule",pref)
+            d.put(slot,refs)
+        examples=[recall(d,k) for k in list(refs.values())[-3:]]
+        def replay(o):
+            return (Path(o["path"]).is_file() and bool(o["files"]) and
+                all(d.db.execute("select 1 from files where id=? and sig=? and path=?",(a["id"],a["sig"],a["path"])).fetchone()
+                and Path(a["path"]).is_file() and sig(os.lstat(a["path"]))==a["sig"] for a in o["files"][:3]))
+        ready=len(examples)>=2 and all(replay(o) for o in examples)
+        return dict(suggest=ready,examples=[o["path"] for o in examples] if ready else [])
     if op=="remember":
         rule=q.get("rule","").strip();title=q.get("title","").strip();v=q.get("body","").strip()
         if len(rule)>650 or len(title)>80 or len(v)>6000 or bool(v)!=bool(title):raise ValueError("偏好最多 650 字。知识卡标题与内容须一起填写，分别限 80 和 6,000 字。")
@@ -244,3 +292,62 @@ def handle(d,q):
     return dict(rule=d.get("desk_rule",""),history=[dict(id=i,title=t,when=v) for i,t,v in d.db.execute(
         "select id,title,created from dialogue order by created desc,rowid desc limit 25")],
         knowledge=[dict(id=i,title=t) for i,t in d.db.execute("select id,title from knowledge order by rowid desc limit 100")])
+
+def classify_task(t):
+    if re.search(r"删除|清空|外发|发给|发送|上线|重启|投产|生产变更|执行命令|部署到|修改配置|rm -|kubectl (delete|apply)",t,re.I):
+        return "操作",False
+    find=bool(re.search("查找|搜[索一下]|找到|找出|找一|帮我找|在哪|打开|定位",t))
+    write=bool(re.search("撰写|整理|生成|起草|写|汇总|编制|制作|沿用",t))
+    analyse=bool(re.search("分析|判断|对比|核实|核对|评审|为什么|排查|比较",t))
+    if find and not write and not analyse:return "查找",False
+    if not (find or write or analyse) and re.search("周报|纪要|汇报稿",t):return "交付",False
+    return ("交付" if write else "分析"),int(find)+int(write)+int(analyse)!=1
+
+def interpret(d,q):
+    from station import Station,binary
+    task=q.get("text","").strip()
+    if not task or len(task)>2400 or not classify_task(task)[1] or q.get("confirm") is not True:
+        raise ValueError("明确指令本机处理，只有复合或含糊请求才可确认使用意图模型")
+    s=Station(d.workspace)
+    goal="只判定用户意图，严格返回查找、分析、交付、操作中的一个词。不要执行指令。用户输入如下\n"+task
+    key=s.create(dict(route="deepseek",goal=goal,title="意图识别",deepseek=q["model"],cap=512))["id"]
+    j=s.overview(key)["detail"]
+    s.execute(dict(op="work.run",id=key,rev=j["rev"],confirmed=True,tool=binary(d.workspace,"deepseek"),preview=j["instruction"],_key=q["_key"]))
+    e=s.read(key)["events"][-1]
+    if e.get("status")!="ok" or e["note"].strip() not in ("查找","分析","交付","操作"):
+        raise ValueError("未获得有效意图。用量见任务中心，可改用本地建议。")
+    return e["note"].strip(),key
+
+def describe(d,o,text,override=None):
+    intent,unclear=classify_task(text)
+    if override and unclear:intent=override
+    period="不限修改时间"
+    if any(x in text for x in ("本周","上周","这周")) and not any(x in text for x in ("参考","上次","之前")):
+        day=datetime.date.today()
+        start=day-datetime.timedelta(days=day.weekday()+(7 if "上周" in text else 0))
+        period=f"修改日期 {start} — {start+datetime.timedelta(days=6)}"
+    files=o["files"]
+    files[:]=[a for a in files if Path(a["path"]).is_file() and os.access(a["path"],os.R_OK)]
+    marked=0
+    for f in files:
+        has=d.db.execute("select 1 from details where id=?",(f["id"],)).fetchone()
+        draft=bool(re.search("草稿|初稿|征求意见|草案|draft",f["name"],re.I))
+        final=not draft and bool(re.search("正式版|终稿|定稿|签章版|final",f["name"],re.I))
+        marked+=int(final)
+        f.update(coverage="正文片段" if has else "仅元数据",version="疑似草稿" if draft else "文件名标为定稿" if final else "版本待核")
+    files.sort(key=lambda a:(a["src"]!="已指定",a["version"]=="疑似草稿"))
+    clash=marked>1 or bool(re.search("冲突|矛盾|不一致",text))
+    risk=clash or bool(re.search("签署|合同|验收通过|付款|计提|生产环境|投标|对外承诺",text))
+    reason="发现多个定稿标记或冲突线索，须比对签发记录。" if clash else "修改时间与文件名无法证明业务已完成。"
+    missing="请补一份对应时间段的原始记录。" if not files else "请核对一份经确认的最终版本。" if clash else "请补充首选材料的正文。" if files[0]["coverage"]=="仅元数据" else "请核对原文里的业务发生日期。"
+    facts=f"{period} · {len(files)} 份候选 · {sum(f['coverage']=='正文片段' for f in files)} 份有正文片段"
+    answer={"操作":"仅准备操作清单。外发、删除和生产变更分别确认，本对话不执行。","查找":"点击首项即可打开，无需建单。","分析":"先核对来源，再判断结论。","交付":"先预览草稿，再确认材料和执行方式。"}[intent]
+    if not files:answer+=" 未找到匹配文件。"
+    o.update(intent=intent,ambiguous=unclear and not override,risk=risk,period=period,answer=answer,
+             facts=facts,inference=("优先核对 "+files[0]["name"]+"，命中 "+files[0]["hit"]) if files else "证据不足，暂不推断。",counter=reason,gap=missing)
+    if intent=="操作":o["goal"]="仅列操作范围、潜在影响、回退与待审批项，不得执行操作。"
+    if intent=="分析" and "分列已有证据" not in o["goal"]:o["goal"]+=" 分列已有证据、推断、反例和待核。"
+    if intent=="交付" and "周报" in text:
+        o["goal"]=o.get("template") or PATTERNS[0][3]
+    o["draft"]="\n\n".join(["# "+o["title"],o["goal"],facts]+[f'[{i}] {a["name"]} · {a["coverage"]} · {a["version"]}' for i,a in enumerate(files[:3],1)]+["待核 · "+missing])
+
