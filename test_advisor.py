@@ -243,3 +243,27 @@ print(json.dumps(dict(type='turn.completed',model='returned',usage=dict(input_to
         out=self.op("sre",kind="磁盘",raw="Filesystem Size Used Avail Use% Mounted on\n/dev/a 10G 9G 1G 90% /mnt/a b\n/dev/b 10G 8G 2G 80% /b\n/dev/c 10G 1G 9G 10% /c")["report"]
         self.assertIn("关注 2 行",out);self.assertIn("优先检查 · /mnt/a b",out)
         self.assertFalse(self.op("archive")["rows"])
+
+    def test_weekly_pasted_mail_and_model(self):
+        a=self.op("ask",text="针对本周项目写一个周报")
+        b=self.op("ask",text="1. 现场完成两轮联调。对方说报告请以邮件方式发给我们。",previous=a["id"])
+        self.assertEqual(b["intent"],"交付")
+        packet=self.op("prepare",id=b["id"],weeklyDraft=True,extra="还需补采日志")
+        self.assertIn("还需补采日志",packet["goal"])
+        with patch("station.binary",return_value="fake"),patch("station.invoke",return_value=(True,"本周完成两轮",{},"small")) as model:
+            out=self.gpt(packet["goal"],weeklyDraft=True,previous=b["id"])
+            msg=model.call_args.args[5]
+            for w in ("本周项目","完成两轮联调","还需补采日志","不外发"):self.assertIn(w,msg)
+            self.assertEqual(out["thread"],a["thread"])
+            self.assertEqual(out["chat"][-1]["reply"],"本周完成两轮")
+    def test_weekly_action_remains_separate(self):
+        a=self.op("ask",text="给项目写周报")
+        b=self.op("ask",text="请你直接发给客户",previous=a["id"])
+        self.assertEqual(b["intent"],"操作")
+        with self.assertRaises(ValueError):self.op("prepare",id=b["id"])
+        self.assertIn("不外发",self.op("prepare",id=b["id"],weeklyDraft=True)["goal"])
+    def test_weekly_resume(self):
+        a=self.op("ask",text="本周周报")
+        with self.d.db:self.d.put("resume_report",a["id"])
+        self.assertEqual(self.op("resumeReport")["id"],a["id"])
+        self.assertEqual(self.op("resumeReport"),{})

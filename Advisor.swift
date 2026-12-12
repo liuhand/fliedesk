@@ -29,7 +29,7 @@ final class AdviceState:ObservableObject{
             guard self.ticket==i else{return}
             self.waiting=false;self.chatting=false
             if !r.str("error").isEmpty{self.issue=r.str("error");return}
-            if op=="prepare"{self.prepared=r;self.preview=true;return}
+            if op=="prepare"{self.prepared=r;self.prepared["weeklyDraft"]=params["weeklyDraft"];self.preview=true;return}
             if op != "web" && op != "intent"{
                 let follow=op=="ask" && !self.turn.isEmpty && !self.input.contains("沿用上次周报")
                 if !follow {self.files=[];self.notes=[];self.pages=[];self.skills=[];self.ruleOn=true}
@@ -45,17 +45,17 @@ final class AdviceState:ObservableObject{
             self.turn=r;self.issue=r.str("saveWarning")
         }
     }
-    func chat(_ model:String,_ cap:Int,brief:String=""){
+    func chat(_ model:String,_ cap:Int,brief:String="",report:Bool=false){
         guard !waiting else{return}
         guard let key=Vault.apiKey(),!key.isEmpty else{issue="未能读取 DeepSeek 密钥，请在「账号与额度」配置或授权。没有发送。";return}
-        request("chat",["text":input,"previous":turn.str("id"),"model":clean(model),"cap":cap,"_key":key,"confirmed":true,"brief":brief,"includeBrief":!brief.isEmpty])
+        request("chat",["weeklyDraft":report,"text":input,"previous":turn.str("id"),"model":clean(model),"cap":cap,"_key":key,"confirmed":true,"brief":brief,"includeBrief":!brief.isEmpty])
     }
-    func gpt(_ pick:Obj,brief:String=""){
-        request("chat",["text":input,"previous":turn.str("id"),"provider":"codex","model":pick.str("model"),"effort":pick.str("effort"),"confirmed":true,"brief":brief,"includeBrief":!brief.isEmpty])
+    func gpt(_ pick:Obj,brief:String="",report:Bool=false){
+        request("chat",["weeklyDraft":report,"text":input,"previous":turn.str("id"),"provider":"codex","model":pick.str("model"),"effort":pick.str("effort"),"confirmed":true,"brief":brief,"includeBrief":!brief.isEmpty])
     }
     func ask(){request("ask",["text":input,"previous":turn.str("id"),"focus":focus])}
-    func prepare(){
-        request("prepare",["id":turn.str("id"),"files":Array(files),"notes":Array(notes),"pages":Array(pages),"skills":Array(skills),"rule":ruleOn])
+    func prepare(_ report:Bool=false){
+        request("prepare",["weeklyDraft":report,"extra":report ? input:"","id":turn.str("id"),"files":Array(files),"notes":Array(notes),"pages":Array(pages),"skills":Array(skills),"rule":ruleOn])
     }
 }
 func selected<T:Hashable>(_ v:T,_ values:Binding<Set<T>>)->Binding<Bool>{
@@ -95,9 +95,12 @@ struct AdviceScreen:View{
     var catalog:[Obj]{h.data.list("catalog")}
     var light:Obj{choose(catalog,"light","low")}
     var pick:Obj{mode=="GPT 高阶" ? choose(catalog,"review","high"):light}
+    var reportThread:Bool{turns.first?.contains("周报")==true && !c.waiting}
     var decision:String{c.focus.isEmpty ? dispatchKind(c.input):"检索选材"}
     var channel:String{
         if mode != "自动"{return mode}
+        if reportThread{return "周报"}
+        if c.input.contains("周报") && decision=="文本执行"{return "本机"}
         if preferPlus && ["轻量问答","文本执行"].contains(decision){return "GPT 轻量"}
         if let last=replies.last,["轻量问答","文本执行"].contains(decision){
             return last.str("provider")=="codex" ? "GPT 轻量":"DeepSeek"
@@ -110,13 +113,16 @@ struct AdviceScreen:View{
         if c.direct && !current.yes("risk") && kind != "review" && dispatchKind(turns.joined(separator:" ")) != "分阶段"{return "deepseek"}
         return budgetRoute(taskRoute(turns.joined(separator:" "),kind,current.yes("risk")),preferPlus)
     }
-    var targetName:String{channel=="本机" ? decision:(channel=="DeepSeek" ? deep:pick.str("model"))}
+    var targetName:String{channel=="周报" ? "原要求 + 补充 + 勾选材料":channel=="本机" ? (c.input.contains("周报") ? "先查资料":decision):(channel=="DeepSeek" ? deep:pick.str("model"))}
     var sendTitle:String{
+        if channel=="周报"{return "预览并写周报"}
+        if channel=="本机" && c.input.contains("周报"){return "查找周报材料"}
         if channel=="本机"{return decision=="分阶段" ? "预览分工":"本机处理"}
         return channel=="DeepSeek" ? "发给 DeepSeek":"发给 GPT"
     }
     func dispatch(){
-        if channel=="本机"{c.ask()}
+        if channel=="周报"{c.prepare(true)}
+        else if channel=="本机"{c.ask()}
         else if channel=="DeepSeek"{c.chat(deep,chatLimit)}
         else{c.gpt(pick)}
     }
@@ -142,7 +148,7 @@ struct AdviceScreen:View{
             if current.isEmpty{
                 Spacer()
                 VStack(alignment:.leading,spacing:11){
-                    Label("FileDesk 2.5  ·  本机工具与 AI 助手",systemImage:"lock.shield").foregroundStyle(accent).font(.callout.weight(.semibold))
+                    Label("FileDesk 2.6  ·  本机工具与 AI 助手",systemImage:"lock.shield").foregroundStyle(accent).font(.callout.weight(.semibold))
                     Text("今天要办什么事？").font(.system(size:30,weight:.semibold))
                     Text("直接问模型，或先在本机找资料。勾选的资料需预览后发送。").font(.system(size:15)).foregroundStyle(dim)
                 }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,6)
@@ -195,7 +201,14 @@ struct AdviceScreen:View{
         .sheet(isPresented:$toolsOpen){
             LocalTools(seed:clean(c.input).isEmpty ? (replies.last?.str("user") ?? turns.joined(separator:"\n")):c.input,answer:clean(c.input).isEmpty ? (replies.last?.str("reply") ?? ""):"",initial:localPage).environmentObject(m)
         }
-        .onAppear{c.load();h.refresh();typing=true}
+        .onAppear{
+            c.load();h.refresh();typing=true
+            if current.isEmpty && c.input.isEmpty && !c.waiting{
+                send(["op":"advise.resumeReport"]){r in
+                    if !r.str("id").isEmpty && c.turn.isEmpty && c.input.isEmpty && !c.waiting{c.turn=r}
+                }
+            }
+        }
         .onChange(of:current.str("id")){_,_ in correction="";replay=[];h.refresh()}
         .onChange(of:linked){_,v in if !v.isEmpty{h.refresh(v)}}
         .alert("发送对话文字给 "+(gptIntent ? light.str("model"):intentModel)+" 判断意图？",isPresented:$confirmIntent){
@@ -267,7 +280,7 @@ struct AdviceScreen:View{
         if let pair=replies.last{
             VStack(alignment:.leading,spacing:10){
                 HStack{
-                    Pill(pair.str("provider")=="codex" ? "GPT · Codex":"DeepSeek",accent)
+                    Pill(pair.str("provider")=="handoff" ? "原对话回填":pair.str("provider")=="codex" ? "GPT · Codex":"DeepSeek",accent)
                     Text((pair.yes("reported") ? "":"请求 · ")+pair.str("model")).font(.caption)
                     Spacer()
                     Text(pair.map("usage")["total_tokens"] == nil ? "用量未回报":String(pair.map("usage").num("total_tokens"))+" Token").font(.caption)
@@ -311,9 +324,9 @@ struct AdviceScreen:View{
                 else{Text((mode=="自动" && channel != "本机" ? decision+" → ":"")+targetName).foregroundStyle(accent).lineLimit(1)}
                 Spacer()
                 Action("仅查本机","magnifyingglass"){c.ask()}.keyboardShortcut(.return,modifiers:.command).disabled(clean(c.input).isEmpty || c.waiting)
-                Action(sendTitle,"arrow.up",true){dispatch()}.keyboardShortcut(.return,modifiers:[.command,.shift]).disabled(clean(c.input).isEmpty || c.waiting)
+                Action(sendTitle,"arrow.up",true){dispatch()}.keyboardShortcut(.return,modifiers:[.command,.shift]).disabled((clean(c.input).isEmpty && channel != "周报") || c.waiting)
             }
-            Text(channel=="本机" ? "本轮不调用模型。可预览材料与分工，再逐步派发。":"发送输入与同一服务最近至多 5 轮问答，消耗额度。切换服务不带历史，候选材料需预览。").font(.caption).foregroundStyle(dim)
+            Text(channel=="周报" ? "下一步核对原要求、补充和选材，点「用 GPT 写周报」生成正文。不会发送邮件。":channel=="本机" ? "本轮不调用模型。可预览材料与分工，再逐步派发。":"发送输入与同一服务最近至多 5 轮问答，消耗额度。切换服务不带历史，候选材料需预览。").font(.caption).foregroundStyle(dim)
         }.card(15).overlay(RoundedRectangle(cornerRadius:13).stroke(accent.opacity(typing ? 0.5:0.1)))
     }
     var resources:some View{
@@ -432,17 +445,18 @@ struct AdvicePreview:View{
     let nodes:[Obj],route:String,deep:String
     @Environment(\.dismiss) var dismiss
     @AppStorage("maxOutput") var limit=2048
+    var drafting:Bool{c.prepared.yes("weeklyDraft")}
     @State var goal=""; @State var brief=""; @State var copied=false; @State var transfer=false
     var body:some View{
         VStack(alignment:.leading,spacing:12){
-            HStack{Text("确认选材").font(.title2.bold());Spacer();Pill("建单不调用模型")}
-            RouteStrip(steps:nodes,pos:0,done:false)
+            HStack{Text(drafting ? "核对材料并生成周报":"确认选材").font(.title2.bold());Spacer();Pill("建单不调用模型")}
+            if !drafting{RouteStrip(steps:nodes,pos:0,done:false)}
             Text("任务目标").fontWeight(.semibold)
-            TextEditor(text:$goal).frame(height:78).padding(6).overlay(RoundedRectangle(cornerRadius:8).stroke(stroke))
-            Text("验收要求  "+c.prepared.str("accept")).font(.callout).foregroundStyle(dim).fixedSize(horizontal:false,vertical:true)
+            TextEditor(text:$goal).frame(height:drafting ? 210:78).padding(6).overlay(RoundedRectangle(cornerRadius:8).stroke(stroke))
+            Text(drafting ? "只生成周报草稿，不执行材料里的操作。":"验收要求  "+c.prepared.str("accept")).font(.callout).foregroundStyle(dim).fixedSize(horizontal:false,vertical:true)
             HStack{Text("选材 · 可删改").fontWeight(.semibold);Spacer();Text("\(brief.count) / 5900 字").font(.caption).foregroundStyle(dim)}
             TextEditor(text:$brief).frame(height:148).padding(6).overlay(RoundedRectangle(cornerRadius:8).stroke(stroke))
-            Text("建单仅存本机。直接问会发送目标、选材和同一服务最近至多 5 轮问答，消耗额度。GPT 使用轻量档。").font(.caption).foregroundStyle(dim).fixedSize(horizontal:false,vertical:true)
+            Text(drafting ? "仅发送上方可编辑文字与摘录，不追加旧问答，不发送原件。":"建单仅存本机。直接问会发送目标、选材和同一服务最近至多 5 轮问答，消耗额度。GPT 使用轻量档。").font(.caption).foregroundStyle(dim).fixedSize(horizontal:false,vertical:true)
             if !h.error.isEmpty{Text(h.error).foregroundStyle(copper)}
             HStack{
                 Button("返回"){dismiss()}.keyboardShortcut(.cancelAction)
@@ -452,19 +466,19 @@ struct AdvicePreview:View{
                     let refs=c.turn.list("skills").filter{c.skills.contains($0.str("name"))}.map{"[$"+$0.str("name")+"]("+$0.str("path")+")"}.joined(separator:" ")
                     m.copy(refs+"\n"+goal+"\n"+c.prepared.str("accept")+"\n"+brief);copied=true
                 }
-                Button("问 GPT"){
-                    c.input=goal;dismiss();c.gpt(choose(h.data.list("catalog"),"light","low"),brief:brief)
-                }.disabled(clean(goal).isEmpty || goal.count>2400 || brief.count>5900 || c.waiting)
+                Button(drafting ? "用 GPT 写周报":"问 GPT"){
+                    c.input=goal;dismiss();c.gpt(choose(h.data.list("catalog"),"light","low"),brief:brief,report:drafting)
+                }.disabled(clean(goal).isEmpty || goal.count>(drafting ? 12000:2400) || brief.count>5900 || c.waiting)
                 Button("直接问 DeepSeek"){
-                    c.input=goal;dismiss();c.chat(deep,limit,brief:brief)
-                }.disabled(clean(goal).isEmpty || goal.count>2400 || brief.count>5900 || c.waiting)
-                Action("创建本机任务","arrow.right.circle",true){
+                    c.input=goal;dismiss();c.chat(deep,limit,brief:brief,report:drafting)
+                }.disabled(clean(goal).isEmpty || goal.count>(drafting ? 12000:2400) || brief.count>5900 || c.waiting)
+                if !drafting{Action("创建本机任务","arrow.right.circle",true){
                     let title=String(clean(goal).prefix(62))
                     let fields:Obj=["thread":c.turn.str("thread").isEmpty ? c.turn.str("id"):c.turn.str("thread"),"title":title,"goal":goal,"accept":c.prepared.str("accept"),"route":route,"plan":asPlan(nodes),"deepseek":deep,"brief":brief,"cap":limit]
                     h.action("create",[:],fields){ok in
                         if ok{dismiss();m.flash("已创建，可在对话中继续")}
                     }
-                }.disabled(clean(goal).isEmpty || brief.count>5900 || h.busy.contains(""))
+                }.disabled(clean(goal).isEmpty || brief.count>5900 || h.busy.contains(""))}
             }
         }.padding(22).frame(width:866).sheet(isPresented:$transfer){
             LocalTools(seed:goal+"\n"+c.prepared.str("accept")+"\n"+brief).environmentObject(m)

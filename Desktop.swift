@@ -752,7 +752,7 @@ struct DeskView:View{
 @main struct FileDeskApp:App{
     @StateObject private var m=Desk()
     var body:some Scene{
-        Window("文件台 2",id:"filedesk2"){DeskView().environmentObject(m)}.defaultSize(width:1170,height:790)
+        Window("FileDesk",id:"filedesk2"){DeskView().environmentObject(m)}.defaultSize(width:1170,height:790)
         .commands{
             CommandGroup(replacing:.newItem){Button("新建任务"){m.compose()}.keyboardShortcut("n",modifiers:.command).disabled(m.composer)}
             CommandGroup(after:.textEditing){
