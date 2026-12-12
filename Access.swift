@@ -269,6 +269,24 @@ func classify(_ s:String)->String{
     if has(["分类","摘要","提取","重命名","短句","标签","纠错","去重","改写","润色"]){return "light"}
     return "text"
 }
+func dispatchKind(_ raw:String)->String{
+    let t=raw.lowercased()
+    func has(_ words:[String])->Bool{words.contains{t.contains($0)}}
+    if has(["删除","清空","发给","外发","发送","重启","生产变更","部署到","上线","投产","执行命令","修改配置","rm -","kubectl delete","kubectl apply"]){return "操作清单"}
+    let find=has(["找一","找出","查找","帮我找","搜索","在哪","打开","定位","找到","搜一下"])
+    let work=has(["分析","对比","整理","撰写","生成","汇总","写","评审","规划","制作","核对","判断"])
+    if find && !work{return "本机查找"}
+    if find || has(["本机","文件夹","微信","文件索引","本周完成","联调记录","测试结果","验收材料","上次周报","知识库","附件","这份文件","本地文件"]){return "检索选材"}
+    if has(["合同","签署","付款","计提","投标","生产环境","对外承诺","技术路线","架构设计","规划","验证方案","重构","编译","单测","代码实现"]) || classify(t)=="review"{return "分阶段"}
+    if has(["润色","改写","缩写","精简","翻译","摘要","起草","周报","纪要","撰写","汇总"]){return "文本执行"}
+    return "轻量问答"
+}
+func taskRoute(_ text:String,_ kind:String,_ risk:Bool)->String{
+    if kind=="general" || kind=="visual"{return "studio"}
+    if risk || kind=="review" || text.contains("规划") || dispatchKind(text)=="分阶段"{return "hybrid"}
+    if kind=="document" || dispatchKind(text)=="文本执行"{return "deepseek"}
+    return suggestedRoute(kind)
+}
 func suggestedRoute(_ kind:String)->String{
     ["visual":"codex","review":"studio","general":"studio","document":"hybrid","light":"codex"][kind] ?? "deepseek"
 }
@@ -287,14 +305,9 @@ func sequenceFor(_ route:String,_ kind:String,_ catalog:[Obj],_ deep:String,_ ov
         let (who,action)=p
         var row:Obj=["who":who,"label":action]
         if who=="codex"{
-            let complex=kind=="review"
-            var group="general",level="low"
-            switch action{
-            case "规划":group=complex || kind=="general" ? "general":"light"
-            case "反例验证":group="general";level="medium"
-            case "复核":group=complex ? "review":"general";level=complex || kind=="general" ? "medium":"low"
-            default:group=["visual","light"].contains(kind) ? kind:"general";level=complex || kind=="general" ? "medium":"low"
-            }
+            let review=["规划","复核","反例验证"].contains(action)
+            let group=review ? "review":(kind=="visual" ? "visual":"light")
+            let level=review ? "high":"low"
             let picked=overrides[String(i)] ?? choose(catalog,group,level)
             row["requested"]=picked.str("model");row["effort"]=picked.str("effort")
         }else if who=="deepseek"{row["requested"]=deep.isEmpty ? "deepseek-flash":deep}
@@ -391,7 +404,7 @@ struct Examples:View{
                 }.labelsHidden().pickerStyle(.segmented)
             }
             RouteStrip(steps:sequenceFor(suggestedRoute(pick),pick,rows,model),pos:0,done:false)
-            Text("根据任务目标推荐模型，默认采用低或中等推理。确认派发后才执行，每一步都可以调整。").font(.callout).foregroundStyle(dim)
+            Text("根据任务目标推荐模型，规划和复核优先高阶，执行优先轻量。确认派发后才执行，每一步都可以调整。").font(.callout).foregroundStyle(dim)
         }
     }
 }

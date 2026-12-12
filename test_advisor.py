@@ -168,3 +168,42 @@ class AdviceTests(unittest.TestCase):
             self.assertEqual(len(call.call_args.kwargs["history"]),10)
             self.assertEqual(len(o["chat"]),6)
 
+    def gpt(self,msg,**kw):
+        with patch("station.catalog",return_value=[dict(id="small",efforts=["low"])]):
+            return self.op("chat",text=msg,provider="codex",model="small",effort="low",confirmed=True,**kw)
+    def test_gpt_cli(self):
+        cli=self.home/"fixture"
+        cli.write_text("""#!/usr/bin/python3
+import json,sys,os
+a=sys.argv
+assert a[a.index('--sandbox')+1]=='read-only' and '--ephemeral' in a and 'shell_tool' in a
+assert a[a.index('-m')+1]=='small' and not os.listdir('.')
+text=sys.stdin.read()
+assert 'Karmada' not in text
+if '再问' in text:assert '第一问' in text and '测试回答' in text
+print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',text='测试回答'))))
+print(json.dumps(dict(type='turn.completed',model='returned',usage=dict(input_tokens=8,output_tokens=2))))
+""");cli.chmod(0o700)
+        with patch("station.binary",return_value=str(cli)):
+            a=self.gpt("第一问")
+            b=self.gpt("再问",previous=a["id"])
+        self.assertEqual(len(b["chat"]),2)
+        self.assertEqual(b["chat"][-1]["model"],"returned")
+        self.assertEqual(self.s.read(b["chatLedger"])["events"][-1]["usage"]["total_tokens"],10)
+    def test_gpt_switch(self):
+        with patch("station.binary",return_value="fake"),patch("station.invoke",return_value=(True,"GPT结果",{},"")) as cli,patch("services.deepseek",return_value=(True,"文本结果",{},"mock")) as api:
+            a=self.chat("专属请求")
+            b=self.gpt("新问题",previous=a["id"])
+            self.assertNotIn("专属请求",cli.call_args.args[5])
+            self.chat("其他",previous=b["id"])
+            self.assertFalse(api.call_args.kwargs["history"])
+    def test_gpt_error(self):
+        with patch("station.binary",return_value="fake"),patch("station.invoke",return_value=(False,"额度不足",{},"")),patch("services.deepseek") as api:
+            with self.assertRaisesRegex(ValueError,"额度不足"):self.gpt("测试")
+            api.assert_not_called()
+    def test_gpt_intent(self):
+        a=self.op("ask",text="先分析再整理 Karmada 周报")
+        with patch("station.catalog",return_value=[dict(id="small",efforts=["low"])]),patch("station.binary",return_value="fake"),patch("station.invoke",return_value=(True,"交付",{},"small")) as cli:
+            b=self.op("intent",id=a["id"],confirm=True,model="small",effort="low",provider="codex")
+            self.assertEqual(b["intent"],"交付")
+            self.assertEqual(cli.call_args.args[2],"意图识别")
