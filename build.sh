@@ -8,7 +8,7 @@ if [ -z "${FILEDESK_BUILD_DIR:-}" ]; then trap 'rm -rf "$cache"' EXIT; fi
 target="$root/FileDesk2.app/Contents"
 mkdir -p "$target/MacOS" "$target/Resources"
 compiler=(/usr/bin/swiftc -swift-version 5 -module-cache-path "$cache/MC" -target "$(uname -m)-apple-macosx14.0")
-"${compiler[@]}" -parse-as-library Desktop.swift Station.swift Access.swift -o "$target/MacOS/FileDesk"
+"${compiler[@]}" -parse-as-library Desktop.swift Station.swift Access.swift WeChat.swift Advisor.swift -o "$target/MacOS/FileDesk"
 "${compiler[@]}" PDFText.swift -o "$target/Resources/pdftext"
 "${compiler[@]}" Icon.swift -o "$cache/DrawIcon"
 "$cache/DrawIcon" "$cache/FileDesk.iconset"
@@ -23,6 +23,8 @@ for code,x,retina in [('icp4',16,0),('icp5',32,0),('icp6',32,1),('ic07',128,0),(
     a+=record(code,(folder/key).read_bytes())
 pathlib.Path(sys.argv[2]).write_bytes(record("icns",a))
 PY
+cp advisor.py "$target/Resources/advisor.py"
+cp inbox.py "$target/Resources/inbox.py"
 cp services.py "$target/Resources/services.py"
 cp station.py "$target/Resources/station.py"
 cp engine.py "$target/Resources/engine.py"

@@ -117,6 +117,7 @@ class Desk:
         CREATE INDEX IF NOT EXISTS mtime ON files(mt);
         CREATE INDEX IF NOT EXISTS sizes ON files(n);
         CREATE INDEX IF NOT EXISTS shaindex ON files(digest) WHERE digest IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS filenames ON files(name COLLATE NOCASE);
         CREATE TABLE IF NOT EXISTS details(id INTEGER PRIMARY KEY,txt TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT);
         """)
@@ -170,6 +171,7 @@ class Desk:
         fn=folder/("微信摘录-"+time.strftime("%Y%m%d-%H%M%S-")+secrets.token_hex(3)+".md")
         with fn.open("x",encoding="utf8") as out:out.write(note)
         self.scan("微信摘录")
+        self.hashes({fn.stat().st_size})
         row=self.db.execute("select id from files where path=?",(str(fn),)).fetchone()
         if row:
             self.db.execute("insert or replace into details(id,txt) values(?,?)",(row[0],compact(note)[:4000]));self.db.commit()
@@ -244,11 +246,13 @@ class Desk:
         result=dict(seen=seen,changed=changed,skipped=skip,errors=len(errors),incomplete=incomplete,at=int(time.time()))
         self.put("scan" if not only else "partial_"+only,result);self.db.commit()
         return result
-    def hashes(self):
-        # Compare every staged file with other copies of the same length, plus all large candidates.
-        chosen=self.db.execute("""select * from files where n>0 and digest IS NULL and n in
-            (select n from files where n>0 group by n having count(distinct inode)>1 and (n>=? or max(hold)=1))
-            order by hold desc,n desc""",(MiB,)).fetchall()
+    def hashes(self,sizes=None):
+        # Hash only same-size candidates. Small WeChat attachments matter too.
+        if sizes is not None and not sizes:return dict(checked=0,errors=0)
+        wanted="" if sizes is None else " and n in ("+",".join("?" for _ in sizes)+")"
+        chosen=self.db.execute("""select path,sig,id,n from files where n>0 and digest IS NULL """+wanted+""" and n in
+            (select n from files where n>0 group by n having count(distinct inode)>1)
+            order by hold desc,n asc""",tuple(sizes or ())).fetchall()
         errors=0
         for i,row in enumerate(chosen):
             if i%20==0:self.progress("核对 SHA-256",i,len(chosen))
@@ -257,7 +261,8 @@ class Desk:
                 self.db.execute("update files set digest=? where id=? and sig=?",(h,row["id"],row["sig"]))
             except (ValueError,OSError):errors+=1
             if i%60==0:self.db.commit()
-        self.put("hashed",dict(at=int(time.time()),errors=errors));self.db.commit()
+        if sizes is None:self.put("hashed",dict(at=int(time.time()),errors=errors))
+        self.db.commit()
         return dict(checked=len(chosen),errors=errors)
     def contents(self):
         used=self.db.execute("select coalesce(sum(length(cast(txt as blob))),0) from details").fetchone()[0]
@@ -302,7 +307,9 @@ class Desk:
              (select digest,n,count(distinct inode) c from files where digest is not null group by digest,n having c>1)""").fetchone()
         vol=shutil.disk_usage(self.home)
         dbbytes=sum(x.stat().st_size for x in self.data.glob("catalog.sqlite3*") if x.is_file())
-        return dict(total=sum(counts.values()),volume=vol.total,free=vol.free,db=dbbytes,details=one("select count(*) from details"),
+        wxdups=one("""select count(*) from files where root glob '*/Documents/xwechat_files/*/msg/file'
+            and digest in (select digest from files where digest is not null group by digest having count(distinct inode)>1)""")
+        return dict(wxDup=wxdups,total=sum(counts.values()),volume=vol.total,free=vol.free,db=dbbytes,details=one("select count(*) from details"),
             large=one("select count(*) from files where n>=104857600"),stars=one("select count(*) from files where star=1"),
             pending=one("select count(*) from files where hold=1"),matched=one("select count(*) from files f where "+holdcheck),
             matchedBytes=one("select sum(n) from files f where "+holdcheck),dupGroups=du[0],dups=du[1],dupBytes=du[2],
@@ -319,6 +326,7 @@ class Desk:
         "duplicate":"f.digest in (select digest from files where digest is not null group by digest having count(distinct inode)>1)",
         "plan":"f.flag='待归档'","recent":"f.mt>=strftime('%s','now','-30 days')+0"}
         if mode in modes:conds.append(modes[mode])
+        if q.get("onlyDup") and mode!="duplicate":conds.append(modes["duplicate"])
         if mode=="wx":conds.append("(f.root glob '*/Documents/xwechat_files/*/msg/file' or f.root like '%/微信摘录')")
         if mode=="notes":conds.append("f.root like '%/微信摘录'")
         for k,col in [("topic","coalesce(nullif(f.custom,''),f.topic)"),("kind","f.kind"),("root","f.root"),("digest","f.digest")]:
@@ -367,10 +375,30 @@ class Desk:
             a=dict(r);matches=a.pop("search")
             a["bodyhit"]=bool(body and any(t not in matches for t in terms))
             a["where"]=str(Path(a["path"]).parent).replace(str(self.home),"~",1)
-            if a["digest"]:
-                a["copies"]=self.db.execute("select count(distinct inode) from files where digest=?",(a["digest"],)).fetchone()[0]-1
             rows.append(a)
+        self.annotate(rows)
         return dict(rows=rows,total=count,n=logical,offset=offset)
+    def annotate(self,rows):
+        # Limit extra lookups to the current page, compare against the entire catalogue.
+        if not rows:return
+        def lookup(col,select,params,where=""):
+            if not params:return {}
+            marks=",".join("?" for _ in params)
+            q=f"select {col},{select} from files where {col} in ({marks}) {where} group by {col}"
+            return {v[0]:tuple(v)[1:] for v in self.db.execute(q,tuple(params))}
+        sizes=lookup("n","count(distinct inode),sum(digest is null)",{a["n"] for a in rows})
+        counts=lookup("digest","count(distinct inode)",{a["digest"] for a in rows if a["digest"]},"and digest is not null")
+        for a in rows:
+            n=a["n"]
+            count,unchecked=sizes[n]
+            pending=bool(n and count>1 and unchecked)
+            copies=counts.get(a["digest"],(1,))[0]-1
+            a["copies"]=copies
+            a["pendingCheck"]=pending
+            a["dupState"]=("empty" if not n else "duplicate" if copies else "pending" if pending
+                           else "linked" if a["links"]>1 else "single")
+            a["differentNamesake"]=bool(self.db.execute("""select 1 from files where name=? collate nocase and inode!=?
+                    and (n!=? or digest!=?) limit 1""",(a["name"],a["inode"],n,a["digest"])).fetchone())
     def mark(self,q):
         field=q["field"];val=q["value"]
         allowed={"star":(0,1),"flag":("","待归档","保留"),"custom":["",OTHER]+[k for k,_ in TOPICS]}
@@ -383,10 +411,16 @@ class Desk:
         if not row:raise ValueError("请刷新文件列表")
         others=[]
         if row["digest"]:
-            for a in self.db.execute("select * from files where digest=? and inode!=? order by hold asc, mt desc",(row["digest"],row["inode"])):
+            seen=set()
+            for a in self.db.execute("select * from files where digest=? and inode!=? order by hold asc, mt desc, path",(row["digest"],row["inode"])):
+                if a["inode"] in seen:continue
+                seen.add(a["inode"])
                 try:fresh=sig(os.lstat(a["path"]))==a["sig"]
                 except OSError:fresh=False
-                others.append(dict(name=a["name"],path=a["path"],hold=a["hold"],fresh=fresh))
+                others.append(dict(name=a["name"],path=a["path"],hold=a["hold"],fresh=fresh,
+                                   source="微信附件" if "/xwechat_files/" in a["root"] else
+                                   "微信文字" if a["root"].endswith("/微信摘录") else
+                                   FOLDERS.get(Path(a["root"]).name,Path(a["root"]).name),mt=a["mt"]))
         try:fresh=sig(os.lstat(row["path"]))==row["sig"]
         except OSError:fresh=False
         text=self.db.execute("select txt from details where id=?",(row["id"],)).fetchone()
@@ -394,7 +428,10 @@ class Desk:
         if text:
             value=text[0];pos=max([value.find(compact(x)) for x in q.get("text","").split()]+[0])
             excerpt=value[max(0,pos-24):pos+110]
-        return dict(others=others,fresh=fresh,excerpt=excerpt)
+        namesakes=[dict(path=v[0],n=v[1],mt=v[2]) for v in self.db.execute("""select path,n,mt from files
+            where name=? collate nocase and inode!=? and (n!=? or digest!=?) order by mt desc limit 4""",
+            (row["name"],row["inode"],row["n"],row["digest"]))]
+        return dict(others=others,fresh=fresh,excerpt=excerpt,namesakes=namesakes)
     def board(self):
         directories=[self.workspace,self.home/"workspace"/"codex-trae"]
         records=[];bad=0
@@ -414,6 +451,9 @@ class Desk:
         return dict(tasks=sorted(records,key=lambda r:-r["updated"]),invalid=bad)
     def execute(self,q):
         op=q.get("op")
+        if isinstance(op,str) and op.startswith("advise."):
+            from advisor import handle
+            return handle(self,q)
         if op=="stats":return self.stats()
         if op in ("ssh.keys","ssh.ref"):
             from services import github_keys
@@ -428,13 +468,21 @@ class Desk:
         if op=="offers":
             from services import offers
             return offers(self,q)
+        if op in ("wx.start","wx.status","wx.pull","wx.ingest"):
+            import inbox
+            if op=="wx.pull":return inbox.pull(self,q)
+            if op=="wx.ingest":
+                with self.lock():return inbox.ingest(self,q)
+            return inbox.bind(q)
         if op=="receive":
             with self.lock():return self.receive(q)
         if op=="wechat":
             with self.lock():
                 if not self.wxroots():raise ValueError("未发现本机微信文件接收目录，或系统未授权读取。可在微信中将附件另存至下载目录。")
                 self.put("wechat",True);self.db.commit()
-                return self.scan("微信文件")
+                result=self.scan("微信文件")
+                result.update(self.hashes())
+                return result
         if op=="unwechat":
             with self.lock():
                 where="root glob '*/Documents/xwechat_files/*/msg/file'"

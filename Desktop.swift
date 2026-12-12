@@ -26,7 +26,7 @@ let resources=Bundle.main.resourceURL ?? appRoot
 let kinds=["演示","PDF","文档","表格","图像","影音","压缩包","安装包","源码","其他"]
 let tabs=[("all","全部文件","magnifyingglass"),("star","我的收藏","star"),("recent","近 30 天","clock"),("plan","待归档","tray"),
           ("storage","空间概览","internaldrive"),("large","大文件","arrow.up.doc"),("duplicate","重复文件","square.on.square"),("hold","待确认目录","checkmark.circle"),
-          ("board","工程记录","arrow.triangle.branch"),("settings","索引设置","slider.horizontal.3"),("hub","任务中心","square.stack.3d.up"),("usage","模型用量","chart.bar.xaxis"),("access","账号与额度","key"),("wx","微信收件箱","bubble.left.and.bubble.right")]
+          ("board","工程记录","arrow.triangle.branch"),("settings","索引设置","slider.horizontal.3"),("hub","任务中心","square.stack.3d.up"),("usage","模型用量","chart.bar.xaxis"),("access","账号与额度","key"),("wx","微信收件箱","bubble.left.and.bubble.right"),("advice","对话工作台","text.bubble")]
 func size(_ n:Int)->String {
     let v=Double(n); if v>=1073741824 {return String(format:"%.2f GiB",v/1073741824)}
     if v>=1048576 {return String(format:"%.1f MiB",v/1048576)}
@@ -76,9 +76,13 @@ func send(_ request:Obj, done:@escaping(Obj)->Void) {
 }
 
 final class Desk:ObservableObject {
-    @Published var nav="hub"
+    @Published var nav="advice"
+    let chat=AdviceState()
     @Published var composer=false; @Published var attach=""
     let hub=Hub()
+    let wx=WXReceiver()
+    @Published var onlyDup=false
+    @Published var onlyNotes=false
     @Published var suggestion=""
     func compose(_ file:String="",_ seed:String=""){attach=file;suggestion=seed;go("hub");composer=true}
     @Published var text="";@Published var kind="";@Published var topic="";@Published var root="";@Published var digest="";@Published var sort="date"
@@ -93,7 +97,7 @@ final class Desk:ObservableObject {
         if !topic.isEmpty{return topic}
         return tabs.first{$0.0==nav}?.1 ?? ["checked":"已找到外部副本","inspect":"需单独核对"][nav] ?? "全部文件"
     }
-    var listMode:Bool{!["storage","settings","board","hub","usage","access"].contains(nav)}
+    var listMode:Bool{!["storage","settings","board","hub","usage","access","advice"].contains(nav)}
     func check(_ a:Obj)->Bool{if !a.str("error").isEmpty{error=a.str("error");return false};return true}
     func flash(_ s:String){notice=s;DispatchQueue.main.asyncAfter(deadline:.now()+3){if self.notice==s{self.notice=""}}}
     func update(_ initial:Bool=false){
@@ -125,7 +129,7 @@ final class Desk:ObservableObject {
         if ["hub","usage"].contains(nav){hub.refresh()}
     }
     func go(_ tab:String,group:String="",type:String="",match:String=""){
-        nav=tab;kind=type;topic=group;root="";digest=match;text="";days=0;offset=0
+        onlyDup=false;onlyNotes=false;nav=tab;kind=type;topic=group;root="";digest=match;text="";days=0;offset=0
         sort=["large","duplicate","checked","inspect","hold"].contains(tab) ? "size":"date"
         item=[:];detail=[:];found=[:];epoch+=1
         if listMode {search()} else if tab=="board"{loadBoard()} else {update()}
@@ -139,7 +143,7 @@ final class Desk:ObservableObject {
         epoch+=1;let id=epoch
         DispatchQueue.main.asyncAfter(deadline:.now()+(delayed ? 0.28:0)){
             if self.epoch != id || !self.listMode{return}
-            let q:Obj=["op":"search","mode":self.nav,"text":self.text,"kind":self.kind,"topic":self.topic,"root":self.root,"sort":self.sort,"days":self.days,"digest":self.digest,"body":self.bodyOn,"offset":self.offset,"limit":60]
+            let q:Obj=["op":"search","mode":(self.nav=="wx" && self.onlyNotes ? "notes":self.nav),"onlyDup":self.onlyDup,"text":self.text,"kind":self.kind,"topic":self.topic,"root":self.root,"sort":self.sort,"days":self.days,"digest":self.digest,"body":self.bodyOn,"offset":self.offset,"limit":60]
             send(q){r in
                 guard self.epoch==id,self.check(r) else{return}
                 self.found=r
@@ -220,7 +224,7 @@ struct Side:View{
             HStack(spacing:10){Image(systemName:"folder.fill.badge.magnifyingglass").font(.system(size:24)).foregroundStyle(accent);Text("文件台").font(.system(size:20,weight:.bold))}.padding(.leading,10).padding(.bottom,5)
             ScrollView{
                 VStack(alignment:.leading,spacing:2){
-                    section("智能工作台");entry(10);entry(13);entry(11);entry(12);entry(8)
+                    section("智能工作台");entry(14);entry(10);entry(13);entry(11);entry(12);entry(8)
                     section("查找");ForEach(0..<4,id:\.self){entry($0)}
                     section("整理");ForEach(4..<8,id:\.self){entry($0)}
                     entry(9)
@@ -365,6 +369,9 @@ struct Inspector:View{
                 }
                 if !m.detail.isEmpty && !m.detail.yes("fresh"){Text("文件已变更或移走，请更新索引。").foregroundStyle(copper)}
                 Divider()
+                duplicateInfo
+                Divider()
+                Action("带到对话工作台","text.bubble"){m.chat.use(a);m.go("advice")}
                 SummaryPanel(file:a).id(a.num("id"))
                 Divider()
                 Text("项目分类").fontWeight(.medium)
@@ -387,13 +394,23 @@ struct Inspector:View{
                     Divider();Text("正文索引片段").fontWeight(.medium)
                     Text(m.detail.str("excerpt")).font(.system(size:12)).lineLimit(6).foregroundStyle(dim).textSelection(.enabled)
                 }
-                if a.num("copies")>0 || a.yes("hold") {duplicateInfo}
+
             }.padding(17).frame(maxWidth:.infinity,alignment:.leading)
         }.frame(width:263).background(Color.white)
     }
     @ViewBuilder var duplicateInfo:some View{
-        Divider()
-        Text("相同内容 · \(a.num("copies")) 个独立副本").fontWeight(.medium)
+        HStack{Text("重复情况").fontWeight(.semibold);Spacer();Pill(duplication(a).0,duplication(a).1)}
+        if a.yes("pendingCheck"){Text("仍有同大小文件未核实，请更新索引。").font(.caption).foregroundStyle(copper)}
+        if a.str("dupState")=="single"{Text("上次索引中未发现内容相同的独立副本。").font(.caption).foregroundStyle(dim)}
+        if a.str("dupState")=="empty"{Text("零字节文件单列，不计入重复组。").font(.caption).foregroundStyle(dim)}
+        if a.yes("differentNamesake"){
+            DisclosureGroup("同名但内容不同"){
+                let names=m.detail.list("namesakes")
+                ForEach(names.indices,id:\.self){i in
+                    Button(compactPath(names[i].str("path"))+" · "+size(names[i].num("n"))){m.reveal(names[i].str("path"))}.buttonStyle(.link).font(.caption).lineLimit(3)
+                }
+            }.font(.caption).foregroundStyle(copper)
+        }
         if a.yes("hold") {Pill(a.yes("verified") ? "已匹配目录外副本":"需单独核对",a.yes("verified") ? accent:copper)}
         if a.num("links")>1 {Text("存在多条硬链接，不计为普通候选。").font(.caption).foregroundStyle(copper)}
         if a.num("copies")>0{
@@ -403,7 +420,7 @@ struct Inspector:View{
                 let c=other[i]
                 Button{m.reveal(c.str("path"))}label:{
                     VStack(alignment:.leading,spacing:4){
-                        Label(c.yes("fresh") ? (c.yes("hold") ? "待确认目录内":"目录外副本"):"已变更，需重新核验",systemImage:"folder")
+                        Label(c.yes("fresh") ? (c.yes("hold") ? "待确认目录内":c.str("source")+" · "+String(dateStr(c.num("mt")).prefix(10))):"已变更，需重新核验",systemImage:"folder")
                             .font(.caption).foregroundColor(c.yes("fresh") ? accent:copper)
                         Text(compactPath(c.str("path"))).font(.caption2).foregroundStyle(dim).lineLimit(4).multilineTextAlignment(.leading)
                     }
@@ -431,7 +448,7 @@ struct FileLine:View{
             }
             Spacer(minLength:2)
             if a.yes("hold"){Image(systemName:a.yes("verified") ? "checkmark.circle":"questionmark.diamond").foregroundStyle(a.yes("verified") ? accent:copper)}
-            else if a.num("copies")>0{Pill("\(a.num("copies")+1) 份",violet)}
+            Pill(duplication(a).0,duplication(a).1).fixedSize().help("按全库文件内容核对，份数包含当前文件。同一硬链接只计一次。")
             VStack(alignment:.trailing,spacing:5){
                 Text(size(a.num("n"))).font(.system(size:12).monospacedDigit())
                 Text(String(dateStr(a.num("mt")).prefix(10))).font(.caption).foregroundStyle(dim)
@@ -463,7 +480,9 @@ struct FileResults:View{
             if !["duplicate","hold"].contains(m.nav) {
                 Picker("",selection:$m.sort){Text("最新修改").tag("date");Text("最大优先").tag("size");Text("按名称").tag("name")}.labelsHidden().frame(width:103).onChange(of:m.sort){_,_ in m.search()}
             }
-            Spacer(); Button("重置"){m.go("all")}.buttonStyle(.link)
+            Spacer()
+            if m.nav != "duplicate"{Toggle("只看重复",isOn:$m.onlyDup).toggleStyle(.checkbox).onChange(of:m.onlyDup){_,_ in m.search()}}
+            Button("重置"){m.go(m.nav=="wx" ? "wx":"all")}.buttonStyle(.link)
         }
     }
     var body:some View{
@@ -471,7 +490,7 @@ struct FileResults:View{
             filters
             if m.nav=="hold" {
                 HStack{Text("仅核对已索引项目");Spacer();Button("需单独核对 \(m.info.num("pending")-m.info.num("matched"))"){m.go("inspect")};Button("已匹配 \(m.info.num("matched"))"){m.go("checked")}}.font(.caption)
-            } else if m.nav=="duplicate"{Text("按相同内容分组。核对至少 1 MiB 的同尺寸文件和待确认目录中的候选，排除同一硬链接。").font(.caption).foregroundStyle(dim)}
+            } else if m.nav=="duplicate"{Text("全库同大小文件用 SHA-256 核对，含微信小文件。份数含当前文件，硬链接不重复计数。").font(.caption).foregroundStyle(dim)}
             HStack(spacing:0){
                 VStack(spacing:0){
                     if m.files.isEmpty{
@@ -711,9 +730,10 @@ struct DeskView:View{
                     else {Action("更新索引","arrow.clockwise"){m.run("refresh")}.disabled(m.busy)}
                     Action("新建任务","plus",true){m.compose()}
                 }.padding(.horizontal,23).padding(.top,12)
-                if m.nav=="wx"{InboxBar()}
-                if !["hub","usage","access"].contains(m.nav){FindBar().padding(.horizontal,23)}
+                if m.nav=="wx"{InboxBar(rx:m.wx)}
+                if !["hub","usage","access","advice"].contains(m.nav){FindBar().padding(.horizontal,23)}
                 switch m.nav{
+                case "advice":AdviceScreen(c:m.chat,h:m.hub)
                 case "access":AccessView()
                 case "hub","usage":HubView(h:m.hub)
                 case "storage":HomePanel()
@@ -738,6 +758,7 @@ struct DeskView:View{
             CommandGroup(after:.textEditing){
                 Button("查找文件"){if !m.listMode{m.go("all")};m.focus+=1}.keyboardShortcut("f",modifiers:.command)
                 Button("刷新当前视图"){if ["hub","usage"].contains(m.nav){m.hub.refresh()}else{m.run("refresh")}}.keyboardShortcut("r",modifiers:.command).disabled(m.busy)
+                Button("对话工作台"){m.go("advice")}.keyboardShortcut("2",modifiers:.command)
                 Button("任务中心"){m.go("hub")}.keyboardShortcut("3",modifiers:.command)
                 Button("空间概览"){m.go("storage")}.keyboardShortcut("1",modifiers:.command)
             }

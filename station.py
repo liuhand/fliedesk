@@ -286,6 +286,11 @@ class Station:
         path.mkdir(mode=0o700)
         try:
             work=path/"work";work.mkdir(mode=0o700)
+            brief=text(q.get("brief",""),5900)
+            if brief:
+                need(not q.get("file"),"请分开提交选材与原文件")
+                j["input"]="选材.md";j["snippet"]=brief
+                with (work/j["input"]).open("x",encoding="utf8") as f:f.write(brief)
             if q.get("file"):
                 src=Path(q["file"])
                 need(src.is_absolute() and not src.name.startswith(".") and src.resolve()==src and src.is_file(),"仅可添加普通文件，链接和隐藏文件已跳过")
@@ -316,6 +321,16 @@ class Station:
             shutil.rmtree(path,ignore_errors=True);raise
         return dict(id=key)
 
+    def export(self,j,path):
+        # Do not overwrite files that an executor or a user may have placed in work/.
+        e=next((e for e in reversed(j["events"]) if e.get("status")=="ok"),None)
+        need(e,"还没有成功的阶段")
+        directory=path/"work"
+        need(directory.resolve()==directory and not directory.is_symlink(),"请核对工作目录")
+        dst=directory/("阶段成果-%02d-%s.md"%(e["seq"],secrets.token_hex(3)))
+        with dst.open("x",encoding="utf8") as f:
+            f.write("# "+j["title"]+" · "+e["label"]+"\n\n"+e["note"]+"\n")
+        return dict(file=str(dst))
     def overview(self,selected):
         alljobs=[];invalid=0
         for path in self.jobs.iterdir():
@@ -412,4 +427,7 @@ class Station:
                     if ok:advance(j)
                     else:j["state"]="failed"
             self.save(j)
+            if op in ("manual","run") and j["events"][-1].get("status")=="ok":
+                try:self.export(j,path)
+                except (OSError,ValueError):return dict(id=key,state=j["state"],error="阶段已完成并记入流转记录，未能另存 Markdown。请核对工作目录，不必重新执行。")
             return dict(id=key,state=j["state"])

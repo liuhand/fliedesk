@@ -14,7 +14,7 @@ enum Vault{
         return SecItemCopyMatching(q as CFDictionary,&status)==errSecSuccess
     }
     static func save(_ name:String,_ key:String)->OSStatus{
-        guard labels.contains(name),!clean(key).isEmpty else{return errSecParam}
+        guard (labels.contains(name) || name==wxAccount),!clean(key).isEmpty else{return errSecParam}
         var q=query(name)
         let data=Data(clean(key).utf8)
         q[kSecValueData as String]=data
@@ -24,8 +24,8 @@ enum Vault{
         if status==errSecDuplicateItem{return SecItemUpdate(query(name) as CFDictionary,[kSecValueData as String:data] as CFDictionary)}
         return status
     }
-    static func apiKey()->String?{
-        var q=query("DeepSeek")
+    static func apiKey(_ name:String="DeepSeek")->String?{
+        var q=query(name)
         q[kSecReturnData as String]=true
         var obj:CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary,&obj)==errSecSuccess,let data=obj as? Data else{return nil}
@@ -156,6 +156,8 @@ struct OffersPanel:View{
 }
 
 struct InboxBar:View{
+    @ObservedObject var rx:WXReceiver
+    @State var connect=false
     @EnvironmentObject var m:Desk
     @State var show=false
     @State var confirm=false
@@ -163,14 +165,18 @@ struct InboxBar:View{
         VStack(alignment:.leading,spacing:7){
             HStack{
                 Pill("微信附件 \(m.info.num("wxCount"))")
-                Pill("手动摘录 \(m.info.num("notes"))",blue)
+                Pill("有副本 \(m.info.num("wxDup"))",violet)
+                Button(m.onlyNotes ? "全部收件":"只看文字 \(m.info.num("notes"))"){m.onlyNotes.toggle();m.onlyDup=false;m.search()}.buttonStyle(.link)
                 Spacer()
-                Action("保存微信摘录","square.and.pencil",true){show=true}
+                Action(rx.active ? rx.state:(rx.issue.isEmpty ? "微信连接":"连接已暂停"),"qrcode",true){connect=true}
+                Action("粘贴摘录","square.and.pencil"){show=true}
                 Action(m.info.yes("wxEnabled") ? "更新附件":"纳管微信文件","arrow.clockwise"){m.run("wechat")}.disabled(m.busy)
                 if m.info.yes("wxEnabled"){Button("移出索引"){confirm=true}.buttonStyle(.link).disabled(m.busy)}
             }
-            Text("只收录本机微信接收文件与主动粘贴的文字。不会读取会话数据库、监听通知或监控剪贴板。").font(.caption).foregroundStyle(dim)
+            Text("副本在全部目录核对。微信连接只收本人发给机器人的文字，可随时暂停。").font(.caption).foregroundStyle(dim)
         }.padding(.horizontal,22)
+        .onAppear{rx.desk=m}
+        .sheet(isPresented:$connect){WXConnection(rx:rx)}
         .sheet(isPresented:$show){MessageSheet().environmentObject(m)}
         .alert("移除微信附件的索引和标签？",isPresented:$confirm){Button("取消",role:.cancel){};Button("移出索引",role:.destructive){m.run("unwechat")}}message:{Text("微信原件和主动保存的摘录会保留。")}
     }

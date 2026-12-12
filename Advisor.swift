@@ -1,0 +1,291 @@
+import SwiftUI
+import AppKit
+
+final class AdviceState:ObservableObject{
+    @Published var input=""; @Published var issue=""; @Published var query=""
+    @Published var waiting=false; @Published var preview=false; @Published var settings=false; @Published var ruleOn=true
+    @Published var home:Obj=[:]; @Published var turn:Obj=[:]; @Published var prepared:Obj=[:]; @Published var focus:Obj=[:]
+    @Published var files=Set<Int>(); @Published var notes=Set<String>(); @Published var pages=Set<String>(); @Published var skills=Set<String>()
+    @Published var section="文件"
+    @Published var direct=false
+    @Published var more=false
+    private var ticket=0
+    func reset(){
+        ticket+=1;input="";query="";issue="";turn=[:];focus=[:];files=[];pages=[];notes=[];skills=[];waiting=false;section="文件";ruleOn=true;direct=false
+    }
+    func use(_ a:Obj){
+        reset();focus=["path":a.str("path"),"name":a.str("name"),"id":a.num("id")]
+        input="从指定材料提取结论、待办和待确认项。"
+    }
+    func load(){
+        send(["op":"advise.home"]){r in if r.str("error").isEmpty{self.home=r}else{self.issue=r.str("error")}}
+    }
+    func request(_ op:String,_ params:Obj){
+        if waiting{return}
+        ticket+=1;let i=ticket
+        waiting=true;issue="";var p=params;p["op"]="advise."+op
+        send(p){r in
+            guard self.ticket==i else{return}
+            self.waiting=false
+            if !r.str("error").isEmpty{self.issue=r.str("error");return}
+            if op=="prepare"{self.prepared=r;self.preview=true;return}
+            if op != "web"{
+                let follow=op=="ask" && !self.turn.isEmpty
+                if !follow {self.files=[];self.notes=[];self.pages=[];self.skills=[];self.ruleOn=true}
+                self.files=self.files.intersection(r.list("files").map{$0.num("id")})
+                self.notes=self.notes.intersection(r.list("notes").map{$0.str("id")})
+                self.pages=self.pages.intersection(r.list("pages").map{$0.str("url")})
+                self.skills=Set(r.list("skills").prefix(3).map{$0.str("name")})
+                if op=="ask" && !self.focus.isEmpty{self.files.insert(self.focus.num("id"))}
+                if op=="recall"{self.focus=[:]}
+                self.input="";self.query="";self.section="文件";self.more=false;self.load()
+            }
+            self.turn=r
+        }
+    }
+    func ask(){request("ask",["text":input,"previous":turn.str("id"),"focus":focus])}
+    func prepare(){
+        request("prepare",["id":turn.str("id"),"files":Array(files),"notes":Array(notes),"pages":Array(pages),"skills":Array(skills),"rule":ruleOn])
+    }
+}
+func selected<T:Hashable>(_ v:T,_ values:Binding<Set<T>>)->Binding<Bool>{
+    Binding(get:{values.wrappedValue.contains(v)},set:{on in
+        if on{values.wrappedValue.insert(v)}else{values.wrappedValue.remove(v)}
+    })
+}
+struct AdviceScreen:View{
+    @EnvironmentObject var m:Desk
+    @ObservedObject var c:AdviceState
+    @ObservedObject var h:Hub
+    @FocusState private var typing:Bool
+    @AppStorage("preferredModel") var deep="deepseek-flash"
+    let examples=[("doc.text","汇总周报","帮我汇总本周完成、存在的问题和下周计划。"),
+                  ("checklist","核对交付","对照项目交付验收材料，列出已完成、缺口和需协调事项。"),
+                  ("point.3.connected.trianglepath.dotted","技术评审","分析通信架构和网络测试结果，区分实测、假设和待验证项。")]
+    var turns:[String]{c.turn["turns"] as? [String] ?? []}
+    var current:Obj{c.turn}
+    var entries:[Obj]{current.list(["文件":"files","知识库":"notes","网页":"pages","助手":"skills"][c.section] ?? "files")}
+    var kind:String{classify(turns.joined(separator:" "))}
+    var route:String{c.direct ? "deepseek":suggestedRoute(kind)}
+    var selectedCount:Int{c.files.count+c.notes.count+c.pages.count}
+    var nodes:[Obj]{sequenceFor(route,kind,h.data.list("catalog"),deep)}
+    var body:some View{
+        VStack(spacing:12){
+            HStack{
+                Action("新对话","plus.bubble"){c.reset();typing=true}
+                Menu{
+                    if c.home.list("history").isEmpty{Text("暂无记录")}
+                    ForEach(c.home.list("history").indices,id:\.self){i in
+                        let a=c.home.list("history")[i]
+                        Button(a.str("title")){c.request("recall",["id":a.str("id")])}
+                    }
+                }label:{Label("历史对话",systemImage:"clock")}.fixedSize().disabled(c.waiting)
+                Spacer()
+                if !current.isEmpty{Button("打开底稿"){m.open(current.str("path"))}.buttonStyle(.link);Action("选材建单","arrow.right.circle",true){c.prepare()}.disabled(c.waiting)}
+                Action("知识库与偏好","books.vertical"){c.settings=true}
+            }
+            if current.isEmpty{
+                Spacer()
+                VStack(alignment:.leading,spacing:11){
+                    Label("本机检索  ·  无需模型额度",systemImage:"lock.shield").foregroundStyle(accent).font(.callout.weight(.semibold))
+                    Text("今天要办什么事？").font(.system(size:30,weight:.semibold))
+                    Text("直接说目标。我会先找文件、微信资料和知识卡，推荐可用助手。").font(.system(size:15)).foregroundStyle(dim)
+                }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,6)
+                editor
+                HStack(spacing:10){
+                    ForEach(0..<examples.count,id:\.self){i in
+                        let a=examples[i]
+                        Button{c.input=a.2;typing=true}label:{
+                            HStack{Image(systemName:a.0).foregroundStyle(accent);Text(a.1).fontWeight(.medium);Spacer();Image(systemName:"arrow.up.left").foregroundStyle(dim).font(.caption)}.card(13)
+                        }.buttonStyle(.plain)
+                    }
+                }
+                HStack{Label("\(m.info.num("total").formatted()) 份文件",systemImage:"folder");Text("·");Text("\(m.info.num("details").formatted()) 份正文片段");Text("·");Text("\(m.info.num("wxCount").formatted()) 份微信附件");Spacer();Button("补充正文片段"){m.run("contents")}.disabled(m.busy).buttonStyle(.link)}.font(.callout).foregroundStyle(dim).padding(.top,4)
+                Spacer();Spacer()
+            }else{
+                ScrollViewReader{proxy in
+                    ScrollView{
+                        VStack(alignment:.leading,spacing:12){
+                            HStack{Spacer();Text(turns.last ?? "").textSelection(.enabled).padding(12).background(accent.opacity(0.09)).cornerRadius(13)}.id("head")
+                            if turns.count>1{DisclosureGroup("前 \(turns.count-1) 条需求"){Text(turns.dropLast().joined(separator:"\n")).font(.callout).foregroundStyle(dim).textSelection(.enabled)}}
+                            HStack(alignment:.top,spacing:9){
+                                Image(systemName:"sparkle.magnifyingglass").font(.title3).foregroundStyle(accent)
+                                VStack(alignment:.leading,spacing:6){
+                                    Text(current.str("answer")).font(.system(size:14,weight:.medium)).fixedSize(horizontal:false,vertical:true)
+                                    Text((current["terms"] as? [String] ?? []).prefix(7).joined(separator:"   ·   ")).lineLimit(2).font(.caption).foregroundStyle(dim)
+                                }
+                            }
+                            resources
+                            plan
+                        }.padding(.trailing,7)
+                    }.onChange(of:current.str("id")){_,_ in proxy.scrollTo("head",anchor:.top)}
+                }
+                editor
+            }
+            if !c.issue.isEmpty{Text(c.issue).foregroundStyle(copper).font(.callout).textSelection(.enabled)}
+        }.padding(.horizontal,24).padding(.bottom,16)
+        .onAppear{c.load();typing=true}
+        .sheet(isPresented:$c.settings){KnowledgeSheet(c:c)}
+        .sheet(isPresented:$c.preview){AdvicePreview(c:c,h:h,nodes:nodes,route:route,deep:deep).environmentObject(m)}
+    }
+
+    var editor:some View{
+        VStack(alignment:.leading,spacing:9){
+            if !c.focus.isEmpty{HStack{Label(c.focus.str("name"),systemImage:"paperclip").lineLimit(1);Button("移除"){c.files.remove(c.focus.num("id"));c.focus=[:]}.buttonStyle(.link)}}
+            ZStack(alignment:.topLeading){
+                if c.input.isEmpty{Text(current.isEmpty ? "例如，结合上次的联调会议纪要，帮我写一份给领导的简短周报…":"补充要求，或点击上方「新对话」切换主题…").foregroundStyle(dim).padding(.top,1).padding(.leading,5)}
+                TextEditor(text:$c.input).scrollContentBackground(.hidden).focused($typing).font(.system(size:15)).frame(height:current.isEmpty ? 70:39).disabled(c.waiting)
+            }
+            HStack{
+                if c.waiting{ProgressView().controlSize(.small);Text("整理中…")}else{Label("对话与底稿仅保存在本机",systemImage:"internaldrive").font(.caption).foregroundStyle(dim)}
+                Spacer();Text("⌘ ↩").font(.caption).foregroundStyle(dim)
+                Action(current.isEmpty ? "发送":"补充","arrow.up",true){c.ask()}.keyboardShortcut(.return,modifiers:.command).disabled(clean(c.input).isEmpty || c.waiting)
+            }
+        }.card(15).overlay(RoundedRectangle(cornerRadius:13).stroke(accent.opacity(typing ? 0.5:0.1)))
+    }
+    var resources:some View{
+        VStack(alignment:.leading,spacing:11){
+            HStack{
+                ForEach(["文件","知识库","网页","助手"],id:\.self){tab in
+                    let key=["文件":"files","知识库":"notes","网页":"pages","助手":"skills"][tab]!
+                    Button{c.section=tab;c.more=false}label:{
+                        Text(tab+"  "+String(current.list(key).count)).fontWeight(.medium).foregroundStyle(c.section==tab ? accent:dim).padding(.horizontal,11).padding(.vertical,7).background(c.section==tab ? accent.opacity(0.10):Color.clear).cornerRadius(7)
+                    }.buttonStyle(.plain)
+                }
+                Spacer();Text("已选 \(selectedCount) 份材料").foregroundStyle(dim).font(.caption)
+            }
+            if c.section=="网页"{
+                HStack{
+                    TextField("仅发送此处的公开关键词给 Bing",text:$c.query).textFieldStyle(.roundedBorder)
+                    Action("联网搜索","globe"){c.request("web",["id":current.str("id"),"query":c.query])}.disabled(clean(c.query).count<2 || c.waiting)
+                    Button("浏览器查找"){
+                        var q=URLComponents(string:"https://www.bing.com/search")!
+                        q.queryItems=[URLQueryItem(name:"q",value:c.query)]
+                        if let u=q.url{NSWorkspace.shared.open(u)}
+                    }.disabled(clean(c.query).count<2)
+                }
+                Text("只返回网页标题、链接和检索摘要，请核实原始页面。").foregroundStyle(dim).font(.caption)
+            }
+            if c.section=="知识库"{
+                let topics=current.list("topics")
+                HStack{ForEach(topics.indices,id:\.self){i in
+                    let topic=topics[i].str("name")
+                    Button(topic){m.go("all",group:topic)}.buttonStyle(.link)
+                }}.font(.caption)
+            }
+            if c.section=="助手"{Text("从本机目录匹配。勾选用于建议分工，也可以复制带助手引用的指令到 Codex。尚未运行。").font(.caption).foregroundStyle(dim)}
+            if entries.isEmpty && c.section != "网页"{Text(c.section=="知识库" ? "还没有匹配的知识卡。在「知识库与偏好」添加项目口径或常用网页。":"暂无匹配，可补充关键词。").foregroundStyle(dim)}
+            ForEach(entries.prefix(c.more ? 12:3).indices,id:\.self){i in
+                let a=entries[i]
+                Divider()
+                row(a)
+            }
+            if entries.count>3{Button(c.more ? "收起":"展开其余 \(entries.count-3) 项"){c.more.toggle()}.buttonStyle(.link).font(.caption)}
+        }.card(14)
+    }
+    @ViewBuilder func row(_ a:Obj)->some View{
+        HStack(spacing:9){
+            if c.section=="文件"{
+                Toggle("",isOn:selected(a.num("id"),$c.files)).labelsHidden()
+                Image(systemName:a.str("src").hasPrefix("微信") ? "bubble.left":"doc.text").foregroundStyle(accent)
+                VStack(alignment:.leading,spacing:3){
+                    Button(a.str("name")){m.open(a.str("path"))}.lineLimit(1).truncationMode(.middle).buttonStyle(.plain).help(compactPath(a.str("path")))
+                    Text([a.str("src"),a.str("match")+"命中 "+a.str("hit"),String(dateStr(a.num("mt")).prefix(10))].joined(separator:" · ")).font(.caption).foregroundStyle(dim).lineLimit(1)
+                }
+                Spacer();Button("定位"){m.reveal(a.str("path"))}.buttonStyle(.link)
+            }else if c.section=="助手"{
+                Toggle("",isOn:selected(a.str("name"),$c.skills)).labelsHidden()
+                VStack(alignment:.leading,spacing:4){Text(a.str("name")).fontWeight(.medium);Text(a.str("desc")).lineLimit(2).font(.caption).foregroundStyle(dim)}
+                Spacer();Button("定位"){m.reveal(a.str("path"))}.buttonStyle(.link)
+            }else if c.section=="网页",let u=URL(string:a.str("url")),u.scheme=="https"{
+                Toggle("",isOn:selected(a.str("url"),$c.pages)).labelsHidden()
+                VStack(alignment:.leading,spacing:4){Link(a.str("title"),destination:u).lineLimit(2);Text((u.host ?? "")+" · "+a.str("desc")).font(.caption).lineLimit(2).foregroundStyle(dim)}
+            }else if c.section=="知识库"{
+                Toggle("",isOn:selected(a.str("id"),$c.notes)).labelsHidden()
+                DisclosureGroup(a.str("title")){Text(a.str("body")).font(.callout).textSelection(.enabled)}
+            }
+        }.toggleStyle(.checkbox)
+    }
+    var plan:some View{
+        VStack(alignment:.leading,spacing:8){
+            HStack{Text("推荐分工").font(.headline);Spacer();Toggle("只用 DeepSeek 写作",isOn:$c.direct).toggleStyle(.checkbox)}
+            RouteStrip(steps:nodes,pos:0,done:false)
+            if !current.str("preferences").isEmpty{Toggle("采用本次偏好  "+current.str("preferences"),isOn:$c.ruleOn).toggleStyle(.checkbox).lineLimit(2)}
+            Text("助手建议  "+current.list("skills").prefix(3).map{$0.str("name")}.joined(separator:"  ·  ")).font(.caption).foregroundStyle(dim).lineLimit(1)
+        }.card(14)
+    }
+}
+
+struct KnowledgeSheet:View{
+    @ObservedObject var c:AdviceState
+    @State var rule=""; @State var title=""; @State var note=""; @State var error=""
+    @Environment(\.dismiss) var dismiss
+    @State var remove=""
+    var body:some View{
+        VStack(alignment:.leading,spacing:12){
+            Text("知识库与偏好").font(.title2.bold())
+            Text("下次默认带上哪些要求？").font(.headline)
+            TextField("例如，命令行优先，用三句话先说结论，费用和进度要有来源。",text:$rule,axis:.vertical).lineLimit(2...4)
+            Text("偏好保存在本机，可随时修改或清空。新一轮检索时生效，派发前还能取消。").font(.caption).foregroundStyle(dim)
+            Divider()
+            Text("新建知识卡").font(.headline)
+            TextField("客户、项目或主题，可选",text:$title)
+            TextField("粘贴项目口径、术语表，或一条 https 网页地址",text:$note,axis:.vertical).lineLimit(4...6)
+            if !c.home.list("knowledge").isEmpty{
+                ScrollView{
+                    ForEach(c.home.list("knowledge").indices,id:\.self){i in
+                        let k=c.home.list("knowledge")[i]
+                        HStack{Text(k.str("title")).lineLimit(1);Spacer();Button("移除"){remove=k.str("id")}.buttonStyle(.link)}
+                    }
+                }.frame(maxHeight:100)
+            }
+            if !error.isEmpty{Text(error).foregroundStyle(copper)}
+            HStack{Button("取消"){dismiss()}.keyboardShortcut(.cancelAction);Spacer()
+                Action("保存到本机","checkmark",true){send(["op":"advise.remember","title":title,"body":note,"rule":rule]){r in
+                    error=r.str("error");if error.isEmpty{c.home=r;dismiss()}
+                }}
+            }
+        }.textFieldStyle(.roundedBorder).padding(22).frame(width:550).onAppear{rule=c.home.str("rule")}
+        .alert("从知识库移除这张卡？",isPresented:Binding(get:{!remove.isEmpty},set:{if !$0{remove=""}})){
+            Button("取消",role:.cancel){}
+            Button("移除",role:.destructive){send(["op":"advise.forget","id":remove]){r in error=r.str("error");if error.isEmpty{c.home=r}}}
+        }message:{Text("后续检索将不再使用。已保存的对话快照和任务保留原有内容。")}
+    }
+}
+struct AdvicePreview:View{
+    @EnvironmentObject var m:Desk
+    @ObservedObject var c:AdviceState
+    @ObservedObject var h:Hub
+    let nodes:[Obj],route:String,deep:String
+    @Environment(\.dismiss) var dismiss
+    @AppStorage("maxOutput") var limit=2048
+    @State var goal=""; @State var brief=""; @State var copied=false
+    var body:some View{
+        VStack(alignment:.leading,spacing:12){
+            HStack{Text("确认任务材料").font(.title2.bold());Spacer();Pill("建单不调用模型")}
+            RouteStrip(steps:nodes,pos:0,done:false)
+            Text("任务目标").fontWeight(.semibold)
+            TextEditor(text:$goal).frame(height:78).padding(6).overlay(RoundedRectangle(cornerRadius:8).stroke(stroke))
+            Text("验收要求  "+c.prepared.str("accept")).font(.callout).foregroundStyle(dim).fixedSize(horizontal:false,vertical:true)
+            HStack{Text("选材 · 可删改").fontWeight(.semibold);Spacer();Text("\(brief.count) / 5900 字").font(.caption).foregroundStyle(dim)}
+            TextEditor(text:$brief).frame(height:148).padding(6).overlay(RoundedRectangle(cornerRadius:8).stroke(stroke))
+            Text("只保存上方任务和选材。未附原件。实际派发需在任务中心确认。复制指令会包含勾选的助手引用，供你在 Codex 中使用。").font(.caption).foregroundStyle(dim).fixedSize(horizontal:false,vertical:true)
+            if !h.error.isEmpty{Text(h.error).foregroundStyle(copper)}
+            HStack{
+                Button("返回"){dismiss()}.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(copied ? "已复制":"复制给 Codex"){
+                    let refs=c.turn.list("skills").filter{c.skills.contains($0.str("name"))}.map{"[$"+$0.str("name")+"]("+$0.str("path")+")"}.joined(separator:" ")
+                    m.copy(refs+"\n"+goal+"\n"+c.prepared.str("accept")+"\n"+brief);copied=true
+                }
+                Action("创建本机任务","arrow.right.circle",true){
+                    let title=String(clean(goal).prefix(62))
+                    let fields:Obj=["title":title,"goal":goal,"accept":c.prepared.str("accept"),"route":route,"plan":asPlan(nodes),"deepseek":deep,"brief":brief,"cap":limit]
+                    h.action("create",[:],fields){ok in
+                        if ok{dismiss();m.go("hub");m.flash("已创建，请检查后派发")}
+                    }
+                }.disabled(clean(goal).isEmpty || brief.count>5900 || h.busy.contains(""))
+            }
+        }.padding(22).frame(width:660).onAppear{goal=c.prepared.str("goal");brief=c.prepared.str("brief");h.error=""}
+    }
+}
