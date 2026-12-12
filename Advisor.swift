@@ -8,6 +8,7 @@ final class AdviceState:ObservableObject{
     @Published var files=Set<Int>(); @Published var notes=Set<String>(); @Published var pages=Set<String>(); @Published var skills=Set<String>()
     @Published var section="文件"
     @Published var direct=false
+    @Published var chatting=false
     @Published var more=false
     private var ticket=0
     func reset(){
@@ -23,10 +24,10 @@ final class AdviceState:ObservableObject{
     func request(_ op:String,_ params:Obj){
         if waiting{return}
         ticket+=1;let i=ticket
-        waiting=true;issue="";var p=params;p["op"]="advise."+op
+        chatting=op=="chat";waiting=true;issue="";var p=params;p["op"]="advise."+op
         send(p){r in
             guard self.ticket==i else{return}
-            self.waiting=false
+            self.waiting=false;self.chatting=false
             if !r.str("error").isEmpty{self.issue=r.str("error");return}
             if op=="prepare"{self.prepared=r;self.preview=true;return}
             if op != "web" && op != "intent"{
@@ -38,11 +39,16 @@ final class AdviceState:ObservableObject{
                 self.skills=Set(r.list("skills").prefix(3).map{$0.str("name")})
                 if self.input.contains("沿用上次周报"){self.focus=[:]}
                 if op=="ask" && !self.focus.isEmpty{self.files.insert(self.focus.num("id"))}
-                if op=="recall"{self.focus=[:]}
+                if op=="recall" || op=="chat"{self.focus=[:]}
                 self.input="";self.query="";self.section="文件";self.more=false;self.load()
             }
-            self.turn=r
+            self.turn=r;self.issue=r.str("saveWarning")
         }
+    }
+    func chat(_ model:String,_ cap:Int,brief:String=""){
+        guard !waiting else{return}
+        guard let key=Vault.apiKey(),!key.isEmpty else{issue="未能读取 DeepSeek 密钥，请在「账号与额度」配置或授权。没有发送。";return}
+        request("chat",["text":input,"previous":turn.str("id"),"model":clean(model),"cap":cap,"_key":key,"confirmed":true,"brief":brief,"includeBrief":!brief.isEmpty])
     }
     func ask(){request("ask",["text":input,"previous":turn.str("id"),"focus":focus])}
     func prepare(){
@@ -63,10 +69,12 @@ struct AdviceScreen:View{
     let examples=[("doc.text","汇总周报","帮我汇总本周完成、存在的问题和下周计划。"),
                   ("checklist","核对交付","对照项目交付验收材料，列出已完成、缺口和需协调事项。"),
                   ("point.3.connected.trianglepath.dotted","技术评审","分析通信架构和网络测试结果，区分实测、假设和待验证项。")]
+    var replies:[Obj]{c.turn.list("chat")}
     var turns:[String]{c.turn["turns"] as? [String] ?? []}
     var current:Obj{c.turn}
     var entries:[Obj]{current.list(["文件":"files","知识库":"notes","网页":"pages","助手":"skills"][c.section] ?? "files")}
     var kind:String{classify(turns.joined(separator:" "))}
+    @AppStorage("maxOutput") var chatLimit=2048
     @State var correction=""
     @State var replay:[String]=[]
     @State var confirmIntent=false
@@ -86,7 +94,7 @@ struct AdviceScreen:View{
     var body:some View{
         VStack(spacing:12){
             HStack{
-                Action("新对话","plus.bubble"){c.reset();typing=true}
+                Action("新对话","plus.bubble"){c.reset();typing=true}.disabled(c.waiting)
                 Menu{
                     if c.home.list("history").isEmpty{Text("暂无记录")}
                     ForEach(c.home.list("history").indices,id:\.self){i in
@@ -95,15 +103,15 @@ struct AdviceScreen:View{
                     }
                 }label:{Label("历史对话",systemImage:"clock")}.fixedSize().disabled(c.waiting)
                 Spacer()
-                if !current.isEmpty{Button("打开底稿"){m.open(current.str("path"))}.buttonStyle(.link);if linked.isEmpty && current.str("intent") != "操作"{Action("预览并建单","arrow.right.circle",true){c.prepare()}.disabled(c.waiting)}}
+                if !current.isEmpty{Button("打开底稿"){m.open(current.str("path"))}.buttonStyle(.link);if linked.isEmpty && current.str("intent") != "操作"{Action("预览选材","arrow.right.circle",true){c.prepare()}.disabled(c.waiting)}}
                 Action("知识库与偏好","books.vertical"){c.settings=true}
             }
             if current.isEmpty{
                 Spacer()
                 VStack(alignment:.leading,spacing:11){
-                    Label("本机检索  ·  无需模型额度",systemImage:"lock.shield").foregroundStyle(accent).font(.callout.weight(.semibold))
+                    Label("FileDesk 2.3  ·  DeepSeek 对话与本机检索",systemImage:"lock.shield").foregroundStyle(accent).font(.callout.weight(.semibold))
                     Text("今天要办什么事？").font(.system(size:30,weight:.semibold))
-                    Text("直接说目标。我会先找文件、微信资料和知识卡，推荐可用助手。").font(.system(size:15)).foregroundStyle(dim)
+                    Text("直接问模型，或先在本机找资料。勾选的资料需预览后发送。").font(.system(size:15)).foregroundStyle(dim)
                 }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,6)
                 editor
                 HStack(spacing:10){
@@ -122,6 +130,7 @@ struct AdviceScreen:View{
                         VStack(alignment:.leading,spacing:12){
                             HStack{Spacer();Text(turns.last ?? "").textSelection(.enabled).padding(12).background(accent.opacity(0.09)).cornerRadius(13)}.id("head")
                             if turns.count>1{DisclosureGroup("前 \(turns.count-1) 条需求"){Text(turns.dropLast().joined(separator:"\n")).font(.callout).foregroundStyle(dim).textSelection(.enabled)}}
+                            answerCard
                             HStack(alignment:.top,spacing:9){
                                 Image(systemName:"sparkle.magnifyingglass").font(.title3).foregroundStyle(accent)
                                 VStack(alignment:.leading,spacing:6){
@@ -143,10 +152,15 @@ struct AdviceScreen:View{
                 }
                 editor
             }
-            if !c.issue.isEmpty{Text(c.issue).foregroundStyle(copper).font(.callout).textSelection(.enabled)}
+            if !c.issue.isEmpty{
+                HStack{
+                    Text(c.issue).foregroundStyle(copper).font(.callout).lineLimit(3).textSelection(.enabled)
+                    Button("账号与额度"){m.go("access")}.buttonStyle(.link)
+                }
+            }
         }.padding(.horizontal,24).padding(.bottom,16)
         .onAppear{c.load();h.refresh();typing=true}
-        .onChange(of:current.str("id")){_,_ in correction="";replay=[]}
+        .onChange(of:current.str("id")){_,_ in correction="";replay=[];h.refresh()}
         .onChange(of:linked){_,v in if !v.isEmpty{h.refresh(v)}}
         .alert("发送对话文字给 "+intentModel+" 判断意图？",isPresented:$confirmIntent){
             Button("取消",role:.cancel){}
@@ -209,6 +223,38 @@ struct AdviceScreen:View{
             }.font(.callout).card(12)
         }
     }
+    @ViewBuilder var answerCard:some View{
+        if let pair=replies.last{
+            VStack(alignment:.leading,spacing:10){
+                HStack{
+                    Pill("DeepSeek",accent)
+                    Text((pair.yes("reported") ? "":"请求 · ")+pair.str("model")).font(.caption)
+                    Spacer()
+                    Text(pair.map("usage")["total_tokens"] == nil ? "用量未回报":String(pair.map("usage").num("total_tokens"))+" Token").font(.caption)
+                    Button("复制回答"){m.copy(pair.str("reply"))}
+                }
+                Text(pair.str("reply")).font(.system(size:15)).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                if replies.count>1{
+                    DisclosureGroup("查看前面的问答"){
+                        ForEach(replies.dropLast().indices,id:\.self){i in
+                            Text(replies[i].str("user")).fontWeight(.medium).textSelection(.enabled)
+                            Text(replies[i].str("reply")).textSelection(.enabled)
+                            Divider()
+                        }
+                    }
+                }
+            }.card(16)
+            Text("本机检索建议 · 未自动发送材料").font(.headline)
+        }
+        else if let last=turns.last{
+            HStack{
+                Pill("仅本地检索 · 未调用对话模型",dim)
+                if clean(c.input).isEmpty{
+                    Button("将原问题放回输入框"){c.input=last;typing=true}.buttonStyle(.link)
+                }
+            }
+        }
+    }
     var editor:some View{
         VStack(alignment:.leading,spacing:9){
             if !c.focus.isEmpty{HStack{Label(c.focus.str("name"),systemImage:"paperclip").lineLimit(1);Button("移除"){c.files.remove(c.focus.num("id"));c.focus=[:]}.buttonStyle(.link)}}
@@ -217,9 +263,12 @@ struct AdviceScreen:View{
                 TextEditor(text:$c.input).scrollContentBackground(.hidden).focused($typing).font(.system(size:15)).frame(height:current.isEmpty ? 70:39).disabled(c.waiting)
             }
             HStack{
-                if c.waiting{ProgressView().controlSize(.small);Text("整理中…")}else{Label("对话与底稿仅保存在本机",systemImage:"internaldrive").font(.caption).foregroundStyle(dim)}
-                Spacer();Text("⌘ ↩").font(.caption).foregroundStyle(dim)
-                Action(current.isEmpty ? "发送":"补充","arrow.up",true){c.ask()}.keyboardShortcut(.return,modifiers:.command).disabled(clean(c.input).isEmpty || c.waiting)
+                if c.waiting{ProgressView().controlSize(.small);Text(c.chatting ? "等待 DeepSeek 回答…":"正在检索…")}else{
+                    Text(replies.isEmpty ? "仅发输入文字 · 可能计费":"带最近至多 5 轮模型问答 · 可能计费").font(.caption).foregroundStyle(dim)
+                }
+                Spacer()
+                Action("仅查本机","magnifyingglass"){c.ask()}.keyboardShortcut(.return,modifiers:.command).disabled(clean(c.input).isEmpty || c.waiting)
+                Action("发给 DeepSeek","arrow.up",true){c.chat(deep,chatLimit)}.keyboardShortcut(.return,modifiers:[.command,.shift]).disabled(clean(c.input).isEmpty || c.waiting).help("使用 "+deep+"。不含本机候选资料和偏好。")
             }
         }.card(15).overlay(RoundedRectangle(cornerRadius:13).stroke(accent.opacity(typing ? 0.5:0.1)))
     }
@@ -342,14 +391,14 @@ struct AdvicePreview:View{
     @State var goal=""; @State var brief=""; @State var copied=false
     var body:some View{
         VStack(alignment:.leading,spacing:12){
-            HStack{Text("确认任务材料").font(.title2.bold());Spacer();Pill("建单不调用模型")}
+            HStack{Text("确认选材").font(.title2.bold());Spacer();Pill("建单不调用模型")}
             RouteStrip(steps:nodes,pos:0,done:false)
             Text("任务目标").fontWeight(.semibold)
             TextEditor(text:$goal).frame(height:78).padding(6).overlay(RoundedRectangle(cornerRadius:8).stroke(stroke))
             Text("验收要求  "+c.prepared.str("accept")).font(.callout).foregroundStyle(dim).fixedSize(horizontal:false,vertical:true)
             HStack{Text("选材 · 可删改").fontWeight(.semibold);Spacer();Text("\(brief.count) / 5900 字").font(.caption).foregroundStyle(dim)}
             TextEditor(text:$brief).frame(height:148).padding(6).overlay(RoundedRectangle(cornerRadius:8).stroke(stroke))
-            Text("只保存上方任务和选材。未附原件。实际派发需在任务中心确认。复制指令会包含勾选的助手引用，供你在 Codex 中使用。").font(.caption).foregroundStyle(dim).fixedSize(horizontal:false,vertical:true)
+            Text("创建任务仅存本机。点「直接问 DeepSeek」将发送上方目标、选材及最近至多 5 轮模型问答，可能计费。不发送原件。").font(.caption).foregroundStyle(dim).fixedSize(horizontal:false,vertical:true)
             if !h.error.isEmpty{Text(h.error).foregroundStyle(copper)}
             HStack{
                 Button("返回"){dismiss()}.keyboardShortcut(.cancelAction)
@@ -358,6 +407,9 @@ struct AdvicePreview:View{
                     let refs=c.turn.list("skills").filter{c.skills.contains($0.str("name"))}.map{"[$"+$0.str("name")+"]("+$0.str("path")+")"}.joined(separator:" ")
                     m.copy(refs+"\n"+goal+"\n"+c.prepared.str("accept")+"\n"+brief);copied=true
                 }
+                Button("直接问 DeepSeek"){
+                    c.input=goal;dismiss();c.chat(deep,limit,brief:brief)
+                }.disabled(clean(goal).isEmpty || goal.count>2400 || brief.count>5900 || c.waiting)
                 Action("创建本机任务","arrow.right.circle",true){
                     let title=String(clean(goal).prefix(62))
                     let fields:Obj=["thread":c.turn.str("thread").isEmpty ? c.turn.str("id"):c.turn.str("thread"),"title":title,"goal":goal,"accept":c.prepared.str("accept"),"route":route,"plan":asPlan(nodes),"deepseek":deep,"brief":brief,"cap":limit]

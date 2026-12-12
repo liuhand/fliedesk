@@ -122,3 +122,49 @@ class AdviceTests(unittest.TestCase):
         for f in self.docs.glob("*"):f.write_text("新版本")
         self.assertFalse(record(a))
 
+
+    def chat(self,msg,**params):
+        return self.op("chat",text=msg,_key="temporary-test-credential",confirmed=True,model="deepseek-flash",**params)
+    def test_chat_transport_and_memory(self):
+        import services
+        def fixture(host,path,key,body):
+            self.assertEqual((host,path),("api.deepseek.com","/chat/completions"))
+            self.assertEqual(body["model"],"deepseek-flash")
+            return dict(model="actual-test",usage=dict(prompt_tokens=7,completion_tokens=5,total_tokens=12),
+                        choices=[{"message":{"content":"测试模型回复"},"finish_reason":"stop"}])
+        self.op("remember",title="Karmada",body="不应自动上传的私人知识",rule="本机偏好")
+        local=self.op("ask",text="Karmada 私人需求")
+        with patch("services.get_json",side_effect=fixture) as network:
+            first=self.chat("Karmada 怎么用",previous=local["id"])
+            second=self.chat("再精简一些",previous=first["id"])
+            self.assertEqual(network.call_count,2)
+            messages=network.call_args.args[-1]["messages"]
+            self.assertEqual([m["role"] for m in messages],["system","user","assistant","user"])
+            self.assertEqual(messages[2]["content"],"测试模型回复")
+            for x in ("私人需求","私人知识","联调报告","本机偏好",str(self.home)):self.assertNotIn(x,str(messages))
+        self.assertEqual(self.op("recall",id=second["id"])["chat"][-1]["model"],"actual-test")
+        self.assertIn("测试模型回复",Path(second["path"]).read_text())
+        self.assertEqual(self.s.overview("")["meter"]["total"],24)
+        self.assertNotIn("temporary-test-credential",str(self.s.read(second["chatLedger"])))
+    def test_chat_requires_explicit_action(self):
+        with patch("services.get_json") as req:
+            with self.assertRaises(ValueError):self.op("chat",text="hello")
+            with self.assertRaises(ValueError):self.op("chat",text="hello",confirmed=True)
+            with self.assertRaises(ValueError):self.chat("hello",brief="未确认选材")
+            req.assert_not_called()
+    def test_chat_failure_no_local_substitution(self):
+        with patch("services.get_json",side_effect=RuntimeError("余额不足")) as network:
+            with self.assertRaisesRegex(ValueError,"余额不足"):self.chat("你好")
+            self.assertEqual(network.call_count,1)
+        self.assertEqual(self.s.overview("")["meter"]["failed"],1)
+        self.assertEqual(self.op("home")["history"],[])
+    def test_chat_brief_and_limit(self):
+        with patch("services.deepseek",return_value=(True,"收到",{},"")) as call:
+            prev=""
+            for n in range(7):
+                o=self.chat(str(n),previous=prev,brief="主动选材",includeBrief=True)
+                prev=o["id"]
+            self.assertIn("主动选材",call.call_args.args[2])
+            self.assertEqual(len(call.call_args.kwargs["history"]),10)
+            self.assertEqual(len(o["chat"]),6)
+
