@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.workagent.FileDesk2</string>
+<key>CFBundleName</key><string>文件台 2</string>
+<key>CFBundleDisplayName</key><string>文件台 2</string>
+<key>CFBundleExecutable</key><string>FileDesk</string>
+<key>CFBundleIconFile</key><string>FileDesk</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>2.0</string>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSDocumentsFolderUsageDescription</key><string>为你建立本机文稿目录，支持搜索、分类和重复文件核对。</string>
+<key>NSDesktopFolderUsageDescription</key><string>索引桌面文件并支持在 Finder 定位。</string>
+<key>NSDownloadsFolderUsageDescription</key><string>索引下载目录，核对大文件和重复文件。</string>
+</dict></plist>
