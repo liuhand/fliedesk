@@ -287,6 +287,10 @@ func taskRoute(_ text:String,_ kind:String,_ risk:Bool)->String{
     if kind=="document" || dispatchKind(text)=="文本执行"{return "deepseek"}
     return suggestedRoute(kind)
 }
+func budgetRoute(_ route:String,_ preferPlus:Bool)->String{
+    guard preferPlus else{return route}
+    return ["hybrid":"studio","deepseek":"codex"][route] ?? route
+}
 func suggestedRoute(_ kind:String)->String{
     ["visual":"codex","review":"studio","general":"studio","document":"hybrid","light":"codex"][kind] ?? "deepseek"
 }
@@ -391,6 +395,7 @@ struct ModelDesigner:View{
 }
 
 struct Examples:View{
+    @AppStorage("preferPlus") var preferPlus=true
     let rows:[Obj]
     @State private var pick="document"
     @AppStorage("preferredModel") var model="deepseek-flash"
@@ -403,7 +408,7 @@ struct Examples:View{
                     Text("开发修复").tag("general");Text("架构评审").tag("review");Text("读图").tag("visual")
                 }.labelsHidden().pickerStyle(.segmented)
             }
-            RouteStrip(steps:sequenceFor(suggestedRoute(pick),pick,rows,model),pos:0,done:false)
+            RouteStrip(steps:sequenceFor(budgetRoute(suggestedRoute(pick),preferPlus),pick,rows,model),pos:0,done:false)
             Text("根据任务目标推荐模型，规划和复核优先高阶，执行优先轻量。确认派发后才执行，每一步都可以调整。").font(.callout).foregroundStyle(dim)
         }
     }

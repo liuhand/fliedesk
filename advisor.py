@@ -242,6 +242,8 @@ def handle(d,q):
     op=q["op"][7:]
     d.db.executescript("""create table if not exists dialogue(id text primary key,title text,created int,data text);
     create table if not exists knowledge(id text primary key,title text,body text);""")
+    if op=="archive":return archive(d,q)
+    if op=="sre":return sre_read(q.get("raw",""),q.get("kind"))
     if op=="chat":return direct_chat(d,q)
     if op=="ask":return ask(d,{k:q[k] for k in ("text","previous","focus") if k in q})
     if op=="intent":
@@ -450,3 +452,94 @@ def direct_chat(d,q):
         obj.update(path="",saveWarning="底稿写入失败，请复制回答。")
         return obj
 
+
+# User-managed exchanges. No clipboard, network or command access in this layer.
+def sre_read(raw,kind):
+    if not isinstance(raw,str) or not raw.strip() or len(raw)>500000:
+        raise ValueError("请粘贴 1 至 500,000 字的终端输出")
+    if kind not in ("Pods","磁盘"):raise ValueError("请选择诊断类型")
+    rows=[];seen=0;skipped=0;cols=None
+    tips={"CrashLoopBackOff":"看上一次容器日志和退出原因，先别重启。","ImagePullBackOff":"查看 Events 中的拉取错误，核对镜像名、版本和仓库权限。",
+          "ErrImagePull":"核对镜像版本、仓库可达性和拉取权限。","Pending":"看调度事件、资源请求、节点限制和 PVC 状态。",
+          "OOMKilled":"核对内存限制与历史峰值，不能仅靠当前用量判断。","Evicted":"查看节点压力、临时存储和驱逐事件。"}
+    for line in raw.splitlines():
+        fields=line.split()
+        if not fields:continue
+        if kind=="磁盘":
+            if fields[0] in ("Filesystem","文件系统"):continue
+            if len(fields)<6 or not re.fullmatch(r"\d+%",fields[4]):skipped+=1;continue
+            value=int(fields[4][:-1]);seen+=1
+            if value>=80:rows.append(("优先检查" if value>=90 else "关注")+" · "+' '.join(fields[5:])[:100]+" 使用 "+str(value)+"% · 核对增长趋势、日志轮转和 inode，不直接删除。")
+            continue
+        if all(k in fields for k in ("NAME","READY","STATUS","RESTARTS")):
+            cols={k:fields.index(k) for k in ("NAMESPACE","NAME","READY","STATUS","RESTARTS") if k in fields};continue
+        if not cols or len(fields)<=max(cols.values()):skipped+=1;continue
+        info={k:fields[n] for k,n in cols.items()}
+        if not re.fullmatch(r"\d+/\d+",info["READY"]) or not info["RESTARTS"].isdigit():skipped+=1;continue
+        seen+=1
+        ready,total=map(int,info["READY"].split("/"))
+        status=info["STATUS"];restarts=int(info["RESTARTS"])
+        if status in ("Completed","Succeeded"):continue
+        if status=="Running" and total>0 and ready==total and not restarts:continue
+        tip=tips.get(status.split(":")[-1])
+        if not tip:tip=("重启数是累计值，间隔采样看增量。" if total and ready==total and status=="Running" else "核对就绪探针、容器状态及最近事件。")
+        rows.append(f'{info.get("NAMESPACE","-")[:63]}/{info["NAME"][:120]} · {status[:50]} · 就绪 {ready}/{total} · 重启 {restarts} · {tip}')
+    if not seen:raise ValueError("格式不匹配。Pod 输出请保留表头，磁盘使用 df -hP。")
+    summary=f"本地快照 · 解析 {seen} 行 · 关注 {len(rows)} 行 · 未解析 {skipped} 行"
+    return dict(report=summary+"\n"+"\n".join(rows[:80] or ["已解析行未触发规则，不代表系统健康。"])+("\n仅显示前 80 条" if len(rows)>80 else "")+"\n单次快照不能确认根因，请补采时间窗口和变化趋势。")
+
+def archive(d,q):
+    db=d.db
+    db.execute("""create table if not exists exchanges(
+      id text primary key, thread text, kind text, title text, source text, prompt text,
+      response text, agent text, created int)""")
+    db.execute("""create temp view if not exists fd_history as
+        select *,rowid as seq from exchanges union all
+        select id,coalesce(json_extract(data,'$.thread'),id),'原生问答',title,
+         case json_extract(data,'$.chat[#-1].provider') when 'codex' then 'FileDesk · GPT' else 'FileDesk · DeepSeek' end,
+         json_extract(data,'$.chat[#-1].user'),json_extract(data,'$.chat[#-1].reply'),'',created,rowid
+        from dialogue where json_array_length(data,'$.chat')>0""")
+    action=q.get("action","list")
+    def field(k,n,required=False):
+        v=q.get(k,"")
+        if not isinstance(v,str) or len(v)>n or (required and not v.strip()):raise ValueError(f"{k} 需填写有效文本，最多 {n} 字")
+        return v.strip()
+    key=field("id",16)
+    def read(k):
+        row=db.execute("select * from fd_history where id=?",(k,)).fetchone()
+        if not row:raise ValueError("未找到归档记录")
+        return dict(zip("id thread kind title source prompt response agent created".split(),row))
+    def display(r):
+        return f'# {r["title"]}\n\n{r["source"]} · {time.strftime("%Y-%m-%d %H:%M",time.localtime(r["created"]))} · {r["kind"]}\n\n{r["prompt"]}\n\n'+(r["response"] or ("待回填" if r["kind"]=="对话" else ""))
+    if action=="list":
+        query=field("query",200)
+        offset=q.get("offset",0)
+        if type(offset)!=int or offset<0:raise ValueError("页码无效")
+        records=db.execute("""select id,title,source,kind,created,response='' from fd_history
+           where instr(lower(kind||char(10)||title||char(10)||source||char(10)||prompt||char(10)||response),lower(?))>0
+           order by created desc,seq desc,id desc limit 41 offset ?""",(query,offset)).fetchall()
+        return dict(rows=[dict(id=i,title=t,source=s,kind=k,date=time.strftime("%m-%d %H:%M",time.localtime(c)),pending=bool(p and k=="对话")) for i,t,s,k,c,p in records[:40]],more=len(records)>40)
+    if action=="save":
+        prompt=field("prompt",60000,True);reply=field("response",150000)
+        source=field("source",50,True);kind=field("kind",10,True)
+        if kind not in ("对话","助手","巡检"):raise ValueError("记录类型错误")
+        title=field("title",120) or prompt.splitlines()[0][:48]
+        agent=field("agent",16)
+        if agent and read(agent)["kind"]!="助手":raise ValueError("助手版本无效")
+        if key and (kind=="助手")!=(read(key)["kind"]=="助手"):raise ValueError("助手与对话请分别保存")
+        thread=read(key)["thread"] if key else secrets.token_hex(8)
+        key=secrets.token_hex(8)
+        with db:
+            db.execute("insert into exchanges values(?,?,?,?,?,?,?,?,?)",(key,thread,kind,title,source,prompt,reply,agent,int(time.time())))
+    elif action=="fill":
+        with db:
+            if db.execute("update exchanges set response=? where id=? and kind='对话' and response=''",(field("response",150000,True),key)).rowcount!=1:
+                raise ValueError("已回填或记录已变化，请另存下一轮。")
+    elif action not in ("open","export"):raise ValueError("无效档案操作")
+    r=read(key)
+    ids=[v[0] for v in db.execute("select id from fd_history where thread=? order by created,seq,id",(r["thread"],))]
+    r.update(version=ids.index(key)+1,count=len(ids))
+    if r["agent"]:r["agentName"]=read(r["agent"])["title"]
+    if action=="export":
+        r["path"]=output(d,secrets.token_hex(8),"\n\n---\n\n".join(display(read(i)) for i in ids))
+    return r

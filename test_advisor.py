@@ -207,3 +207,39 @@ print(json.dumps(dict(type='turn.completed',model='returned',usage=dict(input_to
             b=self.op("intent",id=a["id"],confirm=True,model="small",effort="low",provider="codex")
             self.assertEqual(b["intent"],"交付")
             self.assertEqual(cli.call_args.args[2],"意图识别")
+
+    def test_offline_handoff(self):
+        with patch("advisor.subprocess.run",side_effect=AssertionError),patch("station.invoke",side_effect=AssertionError):
+            a=self.op("archive",action="save",kind="对话",prompt="结构检查",source="ChatGPT Web")
+            self.assertTrue(self.op("archive")["rows"][0]["pending"])
+            b=self.op("archive",action="fill",id=a["id"],response="样本不足")
+            with self.assertRaises(ValueError):self.op("archive",action="fill",id=a["id"],response="覆盖")
+            c=self.op("archive",action="save",kind="对话",id=b["id"],prompt="复核",source="豆包",response="待核")
+            self.assertEqual(c["version"],2)
+            self.assertEqual(self.op("archive",query="样本不足")["rows"][0]["id"],a["id"])
+            export=Path(self.op("archive",action="export",id=c["id"])["path"]).read_text()
+            self.assertIn("豆包",export);self.assertIn("样本不足",export)
+    def test_agent_version(self):
+        a=self.op("archive",action="save",kind="助手",prompt="要求一",source="TRAE")
+        b=self.op("archive",action="save",kind="助手",id=a["id"],prompt="要求二",source="TRAE")
+        self.assertEqual(b["version"],2)
+        c=self.op("archive",action="save",kind="对话",agent=a["id"],source="FileDesk",prompt="执行")
+        self.assertEqual(c["agentName"],"要求一")
+        with self.assertRaises(ValueError):self.op("archive",action="save",kind="对话",id=b["id"],source="其他",prompt="混写")
+    def test_native_archive(self):
+        with patch("services.deepseek",return_value=(True,"档案回答",{},"mock")):
+            a=self.chat("原生归档")
+            b=self.chat("请精简",previous=a["id"])
+        self.assertEqual(self.op("archive",query="档案回答")["rows"][0]["source"],"FileDesk · DeepSeek")
+        self.assertEqual(self.op("archive",action="open",id=b["id"])["count"],2)
+        self.assertNotIn("temporary-test-credential",str(self.op("archive",action="open",id=a["id"])))
+    def test_pods_offline(self):
+        raw="NAMESPACE NAME READY STATUS RESTARTS AGE\ndemo api 0/1 Running 0 2h\ndemo slow 1/1 Running 2 (1m ago) 1h\ndemo worker 0/1 CrashLoopBackOff 8 4m\ndemo job 0/1 Completed 0 1h\nunknown"
+        out=self.op("sre",kind="Pods",raw=raw)["report"]
+        for term in ("关注 3 行","未解析 1 行","就绪探针","累计值","退出原因"):self.assertIn(term,out)
+        self.assertNotIn("demo/job",out)
+        with self.assertRaises(ValueError):self.op("sre",kind="Pods",raw="乱码")
+    def test_disk_local(self):
+        out=self.op("sre",kind="磁盘",raw="Filesystem Size Used Avail Use% Mounted on\n/dev/a 10G 9G 1G 90% /mnt/a b\n/dev/b 10G 8G 2G 80% /b\n/dev/c 10G 1G 9G 10% /c")["report"]
+        self.assertIn("关注 2 行",out);self.assertIn("优先检查 · /mnt/a b",out)
+        self.assertFalse(self.op("archive")["rows"])

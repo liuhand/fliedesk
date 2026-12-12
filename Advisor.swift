@@ -87,6 +87,9 @@ struct AdviceScreen:View{
     @AppStorage("intentModel") var intentModel="deepseek-flash"
     var thread:String{current.str("thread").isEmpty ? current.str("id"):current.str("thread")}
     var linked:String{thread.isEmpty ? "":h.jobs.first{$0.str("thread")==thread}?.str("id") ?? ""}
+    @AppStorage("preferPlus") var preferPlus=true
+    @State private var localPage="交接"
+    @State private var toolsOpen=false
     @State private var mode="自动"
     @State private var gptIntent=true
     var catalog:[Obj]{h.data.list("catalog")}
@@ -95,6 +98,7 @@ struct AdviceScreen:View{
     var decision:String{c.focus.isEmpty ? dispatchKind(c.input):"检索选材"}
     var channel:String{
         if mode != "自动"{return mode}
+        if preferPlus && ["轻量问答","文本执行"].contains(decision){return "GPT 轻量"}
         if let last=replies.last,["轻量问答","文本执行"].contains(decision){
             return last.str("provider")=="codex" ? "GPT 轻量":"DeepSeek"
         }
@@ -104,7 +108,7 @@ struct AdviceScreen:View{
     }
     var route:String{
         if c.direct && !current.yes("risk") && kind != "review" && dispatchKind(turns.joined(separator:" ")) != "分阶段"{return "deepseek"}
-        return taskRoute(turns.joined(separator:" "),kind,current.yes("risk"))
+        return budgetRoute(taskRoute(turns.joined(separator:" "),kind,current.yes("risk")),preferPlus)
     }
     var targetName:String{channel=="本机" ? decision:(channel=="DeepSeek" ? deep:pick.str("model"))}
     var sendTitle:String{
@@ -131,12 +135,14 @@ struct AdviceScreen:View{
                 }label:{Label("历史对话",systemImage:"clock")}.fixedSize().disabled(c.waiting)
                 Spacer()
                 if !current.isEmpty{Button("打开底稿"){m.open(current.str("path"))}.buttonStyle(.link);if linked.isEmpty && current.str("intent") != "操作"{Action("预览选材","arrow.right.circle",true){c.prepare()}.disabled(c.waiting)}}
+                Button("交接与档案"){localPage="交接";toolsOpen=true}.disabled(c.waiting)
+                Button("SRE"){localPage="SRE";toolsOpen=true}.disabled(c.waiting)
                 Action("知识库与偏好","books.vertical"){c.settings=true}
             }
             if current.isEmpty{
                 Spacer()
                 VStack(alignment:.leading,spacing:11){
-                    Label("FileDesk 2.4  ·  GPT / Codex × DeepSeek",systemImage:"lock.shield").foregroundStyle(accent).font(.callout.weight(.semibold))
+                    Label("FileDesk 2.5  ·  本机工具与 AI 助手",systemImage:"lock.shield").foregroundStyle(accent).font(.callout.weight(.semibold))
                     Text("今天要办什么事？").font(.system(size:30,weight:.semibold))
                     Text("直接问模型，或先在本机找资料。勾选的资料需预览后发送。").font(.system(size:15)).foregroundStyle(dim)
                 }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,6)
@@ -186,6 +192,9 @@ struct AdviceScreen:View{
                 }
             }
         }.padding(.horizontal,24).padding(.bottom,16)
+        .sheet(isPresented:$toolsOpen){
+            LocalTools(seed:clean(c.input).isEmpty ? (replies.last?.str("user") ?? turns.joined(separator:"\n")):c.input,answer:clean(c.input).isEmpty ? (replies.last?.str("reply") ?? ""):"",initial:localPage).environmentObject(m)
+        }
         .onAppear{c.load();h.refresh();typing=true}
         .onChange(of:current.str("id")){_,_ in correction="";replay=[];h.refresh()}
         .onChange(of:linked){_,v in if !v.isEmpty{h.refresh(v)}}
@@ -294,6 +303,7 @@ struct AdviceScreen:View{
                 TextEditor(text:$c.input).scrollContentBackground(.hidden).focused($typing).font(.system(size:15)).frame(height:current.isEmpty ? 70:39).disabled(c.waiting)
             }
             HStack{
+                Toggle("Plus 优先",isOn:$preferPlus).toggleStyle(.checkbox).disabled(c.waiting).help("自动模式使用 Codex，不会自动转付费 API。额度不足时用交接与档案。")
                 Picker("模式",selection:$mode){
                     ForEach(["自动","GPT 轻量","GPT 高阶","DeepSeek"],id:\.self){Text($0)}
                 }.frame(width:156).disabled(c.waiting)
@@ -371,7 +381,7 @@ struct AdviceScreen:View{
     }
     var plan:some View{
         VStack(alignment:.leading,spacing:8){
-            HStack{Text("推荐分工").font(.headline);Spacer();if current.yes("risk") || kind=="review" || dispatchKind(turns.joined(separator:" "))=="分阶段"{Pill("重点任务 · 加复核",copper)}else{Toggle("只用 DeepSeek 写作",isOn:$c.direct).toggleStyle(.checkbox)}}
+            HStack{Text("推荐分工").font(.headline);Spacer();if current.yes("risk") || kind=="review" || dispatchKind(turns.joined(separator:" "))=="分阶段"{Pill("重点任务 · 加复核",copper)}else{Toggle("改用 DeepSeek 写作",isOn:$c.direct).toggleStyle(.checkbox)}}
             RouteStrip(steps:nodes,pos:0,done:false)
             if !current.str("preferences").isEmpty{Toggle("采用本次偏好  "+current.str("preferences"),isOn:$c.ruleOn).toggleStyle(.checkbox).lineLimit(2)}
             Text("助手建议  "+current.list("skills").prefix(3).map{$0.str("name")}.joined(separator:"  ·  ")).font(.caption).foregroundStyle(dim).lineLimit(1)
@@ -422,7 +432,7 @@ struct AdvicePreview:View{
     let nodes:[Obj],route:String,deep:String
     @Environment(\.dismiss) var dismiss
     @AppStorage("maxOutput") var limit=2048
-    @State var goal=""; @State var brief=""; @State var copied=false
+    @State var goal=""; @State var brief=""; @State var copied=false; @State var transfer=false
     var body:some View{
         VStack(alignment:.leading,spacing:12){
             HStack{Text("确认选材").font(.title2.bold());Spacer();Pill("建单不调用模型")}
@@ -437,6 +447,7 @@ struct AdvicePreview:View{
             HStack{
                 Button("返回"){dismiss()}.keyboardShortcut(.cancelAction)
                 Spacer()
+                Button("手工交接"){transfer=true}
                 Button(copied ? "已复制":"复制给 Codex"){
                     let refs=c.turn.list("skills").filter{c.skills.contains($0.str("name"))}.map{"[$"+$0.str("name")+"]("+$0.str("path")+")"}.joined(separator:" ")
                     m.copy(refs+"\n"+goal+"\n"+c.prepared.str("accept")+"\n"+brief);copied=true
@@ -455,6 +466,191 @@ struct AdvicePreview:View{
                     }
                 }.disabled(clean(goal).isEmpty || brief.count>5900 || h.busy.contains(""))
             }
-        }.padding(22).frame(width:780).onAppear{goal=c.prepared.str("goal");brief=c.prepared.str("brief");h.error=""}
+        }.padding(22).frame(width:866).sheet(isPresented:$transfer){
+            LocalTools(seed:goal+"\n"+c.prepared.str("accept")+"\n"+brief).environmentObject(m)
+        }.onAppear{goal=c.prepared.str("goal");brief=c.prepared.str("brief");h.error=""}
+    }
+}
+
+struct LocalTools:View {
+    @EnvironmentObject var m:Desk
+    @Environment(\.dismiss) var close
+    let seed:String
+    var answer=""
+    var initial="交接"
+    var returnResult:((String)->Void)?=nil
+    @State private var page="交接"
+    @State private var source="ChatGPT Web"
+    @State private var title=""
+    @State private var prompt=""
+    @State private var reply=""
+    @State private var fillText=""
+    @State private var agent=""
+    @State private var parent=""
+    @State private var selectedRow:Obj=[:]
+    @State private var query=""
+    @State private var offset=0
+    @State private var items:Obj=[:]
+    @State private var info=""
+    @State private var busy=false
+    @State private var sample=false
+    @State private var savedCopy=false
+    @State private var raw=""
+    @State private var report=""
+    @State private var tool="Pods"
+    private let sources=["ChatGPT Web","FileDesk","Codex","TRAE","豆包","DeepSeek","其他"]
+    private var isCard:Bool{page=="助手"}
+    private var command:String{tool=="Pods" ? "kubectl config current-context\nkubectl get pods -A":"df -hP"}
+    private var rec:Obj{selectedRow}
+    private var pending:Bool{rec.str("kind")=="对话" && rec.str("response").isEmpty}
+    func request(_ fields:Obj,_ done:@escaping (Obj)->Void){
+        guard !busy else{return}
+        busy=true;info=""
+        var payload=fields
+        if payload["op"]==nil{payload["op"]="advise.archive"}
+        send(payload){r in
+            busy=false
+            if r.str("error").isEmpty{done(r)}else{info=r.str("error")}
+        }
+    }
+    func reload(_ start:Int=0){
+        request(["action":"list","query":query,"offset":start]){r in items=r;offset=start}
+    }
+    func openRecord(_ id:String){
+        request(["action":"open","id":id]){r in selectedRow=r;fillText="";savedCopy=false}
+    }
+    func save(_ copy:Bool=false){
+        let kind=isCard ? "助手":"对话"
+        let text=prompt.trimmingCharacters(in:.whitespacesAndNewlines)
+        let data:Obj=["action":"save","kind":kind,"id":parent,"title":title,"prompt":text,"source":source,"agent":agent,"response":isCard ? "":reply]
+        request(data){r in
+            savedCopy=copy;if copy{m.copy(r.str("prompt"))}
+            showSaved(r)
+        }
+    }
+    func showSaved(_ r:Obj){
+        selectedRow=r;page="档案";query="";reply="";prompt="";title="";parent="";agent="";reload()
+    }
+    func editor(_ text:Binding<String>,_ height:CGFloat)->some View{
+        TextEditor(text:text).font(.system(size:14)).frame(height:height).padding(5).overlay(RoundedRectangle(cornerRadius:8).stroke(stroke))
+    }
+    var compose:some View{
+        VStack(alignment:.leading,spacing:10){
+            HStack{
+                Picker(isCard ? "来源":"交接平台",selection:$source){ForEach(sources,id:\.self){Text($0)}}.frame(width:202)
+                TextField(isCard ? "助手名，例如 SRE 值班助手":"主题，例如 项目联调排查",text:$title)
+                if !parent.isEmpty{Button("解除关联"){parent=""}}
+            }
+            HStack{
+                Text(isCard ? "能力说明 · 使用条件、输入、做法、输出和验收标准":"提示词 · 仔细核对后再复制到其他平台").fontWeight(.medium)
+                Spacer()
+                if isCard && prompt.isEmpty{Button("用模板"){prompt="职责与适用场景\n需要的输入\n工作步骤\n输出格式\n验收标准与限制\n已验证案例"}}
+                if !agent.isEmpty{Pill("已引用助手")}
+            }
+            editor($prompt,isCard ? 287:146)
+            if !isCard{
+                Text("回复或已有聊天全文 · 可留空，稍后从档案回填")
+                editor($reply,110)
+            }
+            Text(isCard ? "保存为可复用的文字指令。更新时追加版本，保留旧内容。":"只复制上方提示词。不会读取其他应用、监听剪贴板或代发消息。").font(.caption).foregroundStyle(dim)
+            HStack{
+                Button("清空草稿"){prompt="";reply="";parent="";title="";agent=""}
+                Spacer()
+                Button(isCard ? "保存助手版本":"仅归档"){save()}.disabled(clean(prompt).isEmpty)
+                if !isCard{Button("归档并复制提示词"){save(true)}.buttonStyle(.borderedProminent).disabled(clean(prompt).isEmpty)}
+            }
+        }
+    }
+    var records:some View{
+        HStack(alignment:.top,spacing:15){
+            VStack{
+                HStack{TextField("搜主题、平台、提示词或回复",text:$query).onSubmit{reload()};Button("查找"){reload()}}
+                ScrollView{
+                    LazyVStack(alignment:.leading,spacing:6){
+                        if items.list("rows").isEmpty{Text("暂无匹配记录").foregroundStyle(dim)}
+                        ForEach(items.list("rows").indices,id:\.self){i in
+                            let a=items.list("rows")[i]
+                            Button{openRecord(a.str("id"))}label:{
+                                VStack(alignment:.leading,spacing:4){
+                                    Text(a.str("title")).lineLimit(1)
+                                    Text(a.str("source")+" · "+(a.yes("pending") ? "待回填":a.str("kind"))+" · "+a.str("date")).font(.caption).foregroundStyle(dim)
+                                }.frame(maxWidth:.infinity,alignment:.leading).padding(7).background(rec.str("id")==a.str("id") ? accent.opacity(0.13):Color.clear).cornerRadius(7)
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+                HStack{Button("上页"){reload(offset-40)}.disabled(offset==0);Button("下页"){reload(offset+40)}.disabled(!items.yes("more"))}
+            }.frame(width:252)
+            Divider()
+            if rec.isEmpty{Text("选择记录查看详情。可搜索原生问答、手工记录、助手或巡检。").foregroundStyle(dim)}
+            else{detail}
+        }.frame(height:408)
+    }
+    var detail:some View{
+        VStack(alignment:.leading,spacing:9){
+            Text(rec.str("title")).font(.headline).lineLimit(1)
+            Text(rec.str("source")+" · "+rec.str("kind")+" · "+String(rec.num("version"))+" / "+String(rec.num("count"))).font(.caption).foregroundStyle(dim)
+            ScrollView{
+                VStack(alignment:.leading,spacing:8){
+                    Text(rec.str("prompt")).frame(maxWidth:.infinity,alignment:.leading)
+                    if !rec.str("response").isEmpty{Divider();Text(rec.str("response"))}
+                }.textSelection(.enabled)
+            }
+            if !rec.str("agentName").isEmpty{Button("查看助手版本 · "+rec.str("agentName")){openRecord(rec.str("agent"))}.lineLimit(1)}
+            if let back=returnResult,!rec.str("response").isEmpty,rec.str("prompt").hasPrefix(seed.components(separatedBy:"\n").first ?? seed){
+                Button("带回本阶段确认"){back("手工回填 · "+rec.str("source")+"\n"+rec.str("response"));close()}
+            }
+            if pending{
+                Text(savedCopy ? "已复制 · 到目标平台粘贴，再把回复贴到这里":"粘贴原平台回复")
+                editor($fillText,86)
+                Button("回填原记录"){request(["action":"fill","id":rec.str("id"),"response":fillText]){r in selectedRow=r;fillText="";reload(offset)}}.disabled(clean(fillText).isEmpty)
+            }
+            HStack{
+                Button("复制原文"){m.copy(rec.str("prompt"))}
+                Button("导出整组"){request(["action":"export","id":rec.str("id")]){r in m.reveal(r.str("path"))}}
+                if !rec.str("response").isEmpty{Button("复制回复"){m.copy(rec.str("response"))}}
+                if rec.str("kind")=="助手"{
+                    Button("套用助手"){agent=rec.str("id");prompt=rec.str("prompt")+"\n\n任务\n"+prompt;parent="";page="交接"}
+                    Button("修订"){parent=rec.str("id");title=rec.str("title");prompt=rec.str("prompt");source=sources.contains(rec.str("source")) ? rec.str("source"):"FileDesk";agent="";page="助手"}
+                }else{
+                    Button("接下一轮"){parent=rec.str("id");title=rec.str("title");prompt=rec.str("prompt")+"\n\n上轮回复（仅供参考）\n"+rec.str("response")+"\n\n本轮要求\n";reply="";page="交接"}
+                    Button("提炼为助手"){title=rec.str("title");parent="";agent="";prompt=rec.str("prompt");reply="";page="助手"}
+                }
+            }
+        }
+    }
+    var sre:some View{
+        VStack(alignment:.leading,spacing:9){
+            HStack{
+                Picker("检查项",selection:$tool){Text("K8s Pod").tag("Pods");Text("Linux 磁盘").tag("磁盘")}.frame(width:200)
+                Text(command).font(.system(.callout,design:.monospaced)).textSelection(.enabled)
+                Spacer();Button("复制只读命令"){m.copy(command)}
+            }
+            if sample{Button("退出示例并清空"){sample=false;raw="";report=""}}
+            Text(tool=="Pods" ? "先确认集群和权限。粘贴含表头的 Pod 列表。Running 还需核对 READY，重启次数看增量。":"粘贴 df -hP 输出。80% 关注、90% 优先检查，为本机提示阈值。空间充足时也可用 df -i 检查 inode。").font(.callout)
+            editor($raw,110).onChange(of:raw){_,_ in report=""}
+            HStack{
+                Button("载入示例"){sample=true;raw=tool=="Pods" ? "NAMESPACE NAME READY STATUS RESTARTS AGE\ndemo api-1 0/1 CrashLoopBackOff 5 2h\ndemo job-1 0/1 Completed 0 3h":"Filesystem Size Used Avail Use% Mounted on\n/dev/demo 100G 92G 8G 92% /demo"}
+                Button("本机分析"){request(["op":"advise.sre","kind":tool,"raw":raw]){r in report=(sample ? "【示例演练】\n":"")+r.str("report")}}.disabled(clean(raw).isEmpty).buttonStyle(.borderedProminent)
+                Spacer()
+                Button("只存摘要"){request(["action":"save","source":"FileDesk","kind":"巡检","title":tool+" 巡检","prompt":report]){r in showSaved(r)}}.disabled(report.isEmpty)
+                Button("转交接草稿"){prompt="仅给出只读排查顺序、预期结果和下一步。区分证据、推断、待核。\n"+report;reply="";parent="";agent="";title=tool+" 排查";page="交接"}.disabled(report.isEmpty)
+            }
+            ScrollView{Text(report.isEmpty ? "离线分析，不登录服务器，不上传原始输出。摘要可能含资源名，外发前请脱敏。":report).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)}.frame(height:143)
+        }.onChange(of:tool){_,_ in raw="";report="";sample=false}
+    }
+    var body:some View{
+        VStack(alignment:.leading,spacing:12){
+            HStack{
+                Text("本机工具").font(.title2.bold())
+                Picker("",selection:$page){ForEach(["交接","档案","助手","SRE"],id:\.self){Text($0)}}.pickerStyle(.segmented).frame(width:358)
+                Spacer();Button("关闭"){close()}
+            }
+            Divider()
+            switch page{case "档案":records;case "SRE":sre;default:compose}
+            Spacer(minLength:0)
+            Text(info.isEmpty ? "本机保存 · 不调用模型 · 请勿粘贴密码、密钥或完整凭据":info).foregroundStyle(info.isEmpty ? dim:copper).font(.caption).lineLimit(2)
+        }.textFieldStyle(.roundedBorder).padding(20).frame(width:850,height:550).disabled(busy)
+        .onAppear{page=initial;prompt=seed;reply=answer;if !answer.isEmpty{source="FileDesk"};reload()}
     }
 }

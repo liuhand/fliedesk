@@ -67,7 +67,8 @@ struct Composer:View{
     @State var mode="auto"
     @State var edits:[String:Obj]=[:]
     var kindHint:String{classify(title+" "+goal+" "+URL(fileURLWithPath:m.attach).pathExtension)}
-    var route:String{mode=="auto" ? suggestedRoute(kindHint):mode}
+    @AppStorage("preferPlus") var preferPlus=true
+    var route:String{mode=="auto" ? budgetRoute(suggestedRoute(kindHint),preferPlus):mode}
     var planNodes:[Obj]{sequenceFor(route,kindHint,h.data.list("catalog"),deep,edits)}
     @AppStorage("preferredModel") var deep="deepseek-flash"
     @AppStorage("maxOutput") var limit=2048
@@ -194,7 +195,7 @@ struct TaskDialog:View{
     var level:String{nextEffort ?? job.map("now").str("effort")}
     var who:String{job.map("now").str("who")}
     var name:String{role(who)}
-    var heading:String{["manual":"回填 "+name+" 的执行结果","run":"派发给 "+name,"reject":"退回修改","meter":"补录实际用量","accept":"确认验收","cancel":"停止任务"][op] ?? ""}
+    var heading:String{["manual":"回填外部结果 · 原计划 "+name,"run":"派发给 "+name,"reject":"退回修改","meter":"补录实际用量","accept":"确认验收","cancel":"停止任务"][op] ?? ""}
     func apply(){
         var fields:Obj=["note":note,"model":model,"input_tokens":input,"output_tokens":output,"cached_input_tokens":cached,"reasoning_output_tokens":reasoning,"total_tokens":total,"seq":event.num("seq"),"confirmed":op=="run","tool":h.data.map("tools").str(who)]
         if op=="run" && who=="codex"{
@@ -241,6 +242,7 @@ struct TaskDialog:View{
         }.textFieldStyle(.roundedBorder).padding(24).frame(width:560).preferredColorScheme(.light)
         .onAppear{
             h.error=""
+            if op=="manual"{note=event.str("fromArchive")}
             if op=="meter"{
                 if event.str("model_by")=="manual"{model=event.str("model")}
                 if event.str("meter")=="manual"{
@@ -265,6 +267,8 @@ struct WorkDetail:View{
     var status:String{j.str("state")}
     var waiting:Bool{["ready","failed"].contains(status)}
     var tools:Obj{h.data.map("tools")}
+    @State private var transfer=false
+    @State private var returned=""
     func dialog(_ name:String,_ e:Obj=[:]){op=name;record=e;opened=j;show=true}
     var body:some View{
         VStack(alignment:.leading,spacing:13){
@@ -296,7 +300,10 @@ struct WorkDetail:View{
                     LogLine(e:e){dialog("meter",e)}
                 }
             }.card(16)
-        }.sheet(isPresented:$show){TaskDialog(h:h,job:opened,op:op,event:record)}
+        }.sheet(isPresented:$transfer,onDismiss:{
+            if !returned.isEmpty{dialog("manual",["fromArchive":returned]);returned=""}
+        }){LocalTools(seed:"任务 "+j.str("id")+" · 阶段 "+String(j.num("pos")+1)+" · 修订 "+String(j.num("rev"))+"\n"+j.str("title")+"\n"+j.str("instruction"),returnResult:{returned=$0}).environmentObject(m)}
+        .sheet(isPresented:$show){TaskDialog(h:h,job:opened,op:op,event:record)}
     }
     @ViewBuilder var actions:some View{
         if status=="running" || h.busy.contains(j.str("id")){
@@ -305,7 +312,8 @@ struct WorkDetail:View{
             if tools.str(who).isEmpty{Text(role(who)+" 使用手动交接。复制指令到客户端，完成后回填。").foregroundStyle(copper).font(.caption)}
             HStack(spacing:8){
                 if !tools.str(who).isEmpty{Action(status=="failed" ? "重试此步":"执行此步","play.fill",true){dialog("run")}}
-                Action("复制交接指令","doc.on.doc",tools.str(who).isEmpty){m.copy(j.str("instruction"))}
+                Button("归档交接"){transfer=true}
+                Button("复制指令"){m.copy(j.str("instruction"))}
                 Action("回填结果","arrow.down.doc"){dialog("manual")}
                 if j.num("pos")>0{Button("退回"){dialog("reject")}.buttonStyle(.link)}
             }
